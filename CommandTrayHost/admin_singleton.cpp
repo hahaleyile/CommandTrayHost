@@ -41,17 +41,18 @@ BOOL IsMyProgramRegisteredForStartup(PCWSTR pszAppName)
 
 	if (fSuccess)
 	{
-		*wcsrchr(szPathToExe_reg, L'"') = 0;
-		/*size_t len = 0;
-		if (SUCCEEDED(StringCchLength(szPathToExe_reg, ARRAYSIZE(szPathToExe_reg), &len)))
+		PWSTR last_quote = wcsrchr(szPathToExe_reg, L'"');
+		if (last_quote != NULL && szPathToExe_reg[0] == L'"' && last_quote > szPathToExe_reg)
 		{
-			LOGMESSAGE(L"[%c] [%c] \n", szPathToExe_reg[len - 1], szPathToExe_reg[len - 2]);
-			szPathToExe_reg[len - 2] = 0; // There is a space at end except for quote ".
-		}*/
-		fSuccess = (wcscmp(szPathToExe, szPathToExe_reg + 1) == 0) ? TRUE : FALSE;
-		//fSuccess = (wcslen(szPathToExe) > 0) ? TRUE : FALSE;
-		LOGMESSAGE(L"\n szPathToExe_reg: %s\n szPathToExe    : %s \nfSuccess:%d \n", szPathToExe_reg + 1, szPathToExe, fSuccess);
-
+			*last_quote = 0;
+			fSuccess = (wcscmp(szPathToExe, szPathToExe_reg + 1) == 0) ? TRUE : FALSE;
+			LOGMESSAGE(L"\n szPathToExe_reg: %s\n szPathToExe    : %s \nfSuccess:%d \n", szPathToExe_reg + 1, szPathToExe, fSuccess);
+		}
+		else
+		{
+			fSuccess = (wcscmp(szPathToExe, szPathToExe_reg) == 0) ? TRUE : FALSE;
+			LOGMESSAGE(L"\n szPathToExe_reg: %s\n szPathToExe    : %s \nfSuccess:%d \n", szPathToExe_reg, szPathToExe, fSuccess);
+		}
 	}
 
 	if (hKey != NULL)
@@ -378,7 +379,12 @@ bool init_cth_path()
 	{
 		return false;
 	}
-	*wcsrchr(szPathToExeDir, L'\\') = 0;
+	PWSTR last_slash = wcsrchr(szPathToExeDir, L'\\');
+	if (last_slash == NULL)
+	{
+		return false;
+	}
+	*last_slash = 0;
 	if (FAILED(StringCchCopy(szPathToExeToken, ARRAYSIZE(szPathToExeToken), szPathToExe)))
 	{
 		return false;

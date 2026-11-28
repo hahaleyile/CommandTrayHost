@@ -1949,19 +1949,22 @@ int init_global(HANDLE& ghJob, HICON& hIcon)
 			if (pIdx == NULL)
 			{
 				msg_prompt(/*NULL, */L"cmd must contain .exe four characters", L"Warning", MB_OK | MB_ICONWARNING);
-			}
-			if (pIdx)
-			{
-				*(pIdx + 4) = 0;
-			}
-			bool file_exist = PathFileExists(commandLine);
-			if (!file_exist)
-			{
 				i["enabled"] = false;
 				i["default_enabled"] = false;
-				LOGMESSAGE(L"File not exist! %S %s\n", i["name"], commandLine);
+				i["exe_seperator"] = -1;
 			}
-			i["exe_seperator"] = static_cast<int>(pIdx - commandLine);
+			else
+			{
+				*(pIdx + 4) = 0;
+				bool file_exist = PathFileExists(commandLine);
+				if (!file_exist)
+				{
+					i["enabled"] = false;
+					i["default_enabled"] = false;
+					LOGMESSAGE(L"File not exist! %S %s\n", i["name"], commandLine);
+				}
+				i["exe_seperator"] = static_cast<int>(pIdx - commandLine);
+			}
 		}
 
 		if (json_object_has_member(i, "crontab_config"))
@@ -2075,21 +2078,23 @@ inline HWND get_hwnd_from_json(nlohmann::json& jsp)
 			{
 				jsp["hwnd"] = reinterpret_cast<int64_t>(hWnd);
 				jsp["win_num"] = static_cast<int>(num_of_windows);
-				nlohmann::json& cache_i_ref = global_cache_configs_pointer != nullptr ? (*global_cache_configs_pointer)[cache_config_cursor] : nullptr;
+				nlohmann::json* cache_i_ptr = (enable_cache && global_cache_configs_pointer != nullptr)
+					? &((*global_cache_configs_pointer)[cache_config_cursor])
+					: nullptr;
 				int valid = 0;
-				if (enable_cache)
+				if (cache_i_ptr != nullptr)
 				{
-					valid = cache_i_ref["valid"].get<int>();
+					valid = (*cache_i_ptr)["valid"].get<int>();
 				}
 				if (json_object_has_member(jsp, "alpha"))
 				{
 					bool sucess_set_alpha = false;
-					if (enable_cache && !disable_cache_alpha)
+					if (cache_i_ptr != nullptr && !disable_cache_alpha)
 					{
 
 						if (check_cache_valid(valid, cAlpha))
 						{
-							set_wnd_alpha(hWnd, cache_i_ref["alpha"]);
+							set_wnd_alpha(hWnd, (*cache_i_ptr)["alpha"]);
 							sucess_set_alpha = true;
 						}
 					}
@@ -2107,10 +2112,10 @@ inline HWND get_hwnd_from_json(nlohmann::json& jsp)
 				bool use_pos = false;
 				bool use_size = false;
 				int x = 0, y = 0, cx = 0, cy = 0;
-				if (enable_cache && !disable_cache_position && check_cache_valid(valid, cPosition))
+				if (cache_i_ptr != nullptr && !disable_cache_position && check_cache_valid(valid, cPosition))
 				{
-					x = cache_i_ref["left"];
-					y = cache_i_ref["top"];
+					x = (*cache_i_ptr)["left"];
+					y = (*cache_i_ptr)["top"];
 					use_pos = true;
 				}
 				else
@@ -2122,10 +2127,10 @@ inline HWND get_hwnd_from_json(nlohmann::json& jsp)
 						x = ref[0]; y = ref[1];
 					}
 				}
-				if (enable_cache && !disable_cache_size && check_cache_valid(valid, cSize))
+				if (cache_i_ptr != nullptr && !disable_cache_size && check_cache_valid(valid, cSize))
 				{
-					cx = cache_i_ref["right"].get<int>() - cache_i_ref["left"].get<int>();
-					cy = cache_i_ref["bottom"].get<int>() - cache_i_ref["top"].get<int>();
+					cx = (*cache_i_ptr)["right"].get<int>() - (*cache_i_ptr)["left"].get<int>();
+					cy = (*cache_i_ptr)["bottom"].get<int>() - (*cache_i_ptr)["top"].get<int>();
 					use_size = true;
 				}
 				else
@@ -2543,6 +2548,10 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 			BOOL retValue = GetExitCodeProcess(reinterpret_cast<HANDLE>(handle), &lpExitCode);
 			if (retValue != 0 && lpExitCode != STILL_ACTIVE)
 			{
+				if (handle != 0)
+				{
+					CloseHandle(reinterpret_cast<HANDLE>(handle));
+				}
 				itm["running"] = false;
 				itm["en_job"] = false;
 				itm["handle"] = 0;
@@ -2563,7 +2572,7 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 				{
 					if (is_show != static_cast<bool>(IsWindowVisible(hwnd)))
 					{
-						itm["hwnd"] = !is_show;
+						itm["show"] = !is_show;
 						is_show = !is_show;
 					}
 				}
@@ -2837,7 +2846,7 @@ void create_process(
 		si.dwY = jsp["position"][1];
 		LOGMESSAGE(L"%s position:(%d,%d)\n", name.c_str(), si.dwX, si.dwY);
 	}
-	if (!not_host_by_commandtrayhost && enable_cache && !disable_cache_position)
+	if (!not_host_by_commandtrayhost && enable_cache && !disable_cache_size)
 	{
 		if (!start_show_silent)
 		{
@@ -2894,7 +2903,7 @@ void create_process(
 		const size_t buffer_len = 256;
 		char buffer[buffer_len];
 		size_t idx = 0;
-		printf_to_bufferA(buffer, buffer_len - idx, idx,
+		printf_to_bufferA(buffer, buffer_len, idx,
 			"si.wShowWindow:%s start_show:%s",
 			si.wShowWindow == SW_SHOW ? "SW_SHOW" : "SW_HIDE",
 			start_show ? "true" : "false"
@@ -2906,7 +2915,17 @@ void create_process(
 
 	// https://stackoverflow.com/questions/53208/how-do-i-automatically-destroy-child-processes-in-windows
 	// Launch child process - example is notepad.exe
-	if (false == require_admin && CreateProcess(NULL, commandLine, NULL, NULL, FALSE, CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB, NULL, working_directory, &si, &pi))
+	BOOL bCreateOk = FALSE;
+	if (false == require_admin)
+	{
+		bCreateOk = CreateProcess(NULL, commandLine, NULL, NULL, FALSE, CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB, NULL, working_directory, &si, &pi);
+		if (!bCreateOk && GetLastError() == ERROR_ACCESS_DENIED)
+		{
+			// Windows 8+ supports nested Job Objects; fallback when parent Job disallows breakaway.
+			bCreateOk = CreateProcess(NULL, commandLine, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, working_directory, &si, &pi);
+		}
+	}
+	if (bCreateOk)
 	{
 		if (!not_host_by_commandtrayhost)
 		{
@@ -2973,92 +2992,94 @@ void create_process(
 		if (require_admin || ERROR_ELEVATION_REQUIRED == error_code)
 		{
 			//jsp["require_admin"] = true;
-			int exe_seperator = jsp["exe_seperator"];
-
-			std::wstring parameters_wstring = commandLine + exe_seperator + 4;
-			*(commandLine + exe_seperator + 4) = 0;
-			std::wstring file_wstring = commandLine;
-
-			LOGMESSAGE(L"ERROR_ELEVATION_REQUIRED! %s %s\n", file_wstring.c_str(), parameters_wstring.c_str());
-			SHELLEXECUTEINFO shExInfo = { 0 };
-			shExInfo.cbSize = sizeof(shExInfo);
-			shExInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
-			shExInfo.hwnd = NULL;
-			shExInfo.lpVerb = _T("runas");                // Operation to perform
-			shExInfo.lpFile = file_wstring.c_str();       // Application to start    
-			shExInfo.lpParameters = parameters_wstring.c_str();                  // Additional parameters
-			shExInfo.lpDirectory = working_directory;
-			shExInfo.nShow = start_show ? SW_SHOW : SW_HIDE;
-			//shExInfo.nShow = SW_HIDE;
-			shExInfo.hInstApp = NULL;
-
-			if (start_show)
+			int exe_seperator = jsp.value("exe_seperator", -1);
+			if (exe_seperator >= 0)
 			{
-				shExInfo.fMask |= SEE_MASK_NOASYNC;
-			}
+				std::wstring parameters_wstring = commandLine + exe_seperator + 4;
+				*(commandLine + exe_seperator + 4) = 0;
+				std::wstring file_wstring = commandLine;
 
-			if (ShellExecuteEx(&shExInfo))
-			{
-				if (not_host_by_commandtrayhost)
+				LOGMESSAGE(L"ERROR_ELEVATION_REQUIRED! %s %s\n", file_wstring.c_str(), parameters_wstring.c_str());
+				SHELLEXECUTEINFO shExInfo = { 0 };
+				shExInfo.cbSize = sizeof(shExInfo);
+				shExInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
+				shExInfo.hwnd = NULL;
+				shExInfo.lpVerb = _T("runas");                // Operation to perform
+				shExInfo.lpFile = file_wstring.c_str();       // Application to start    
+				shExInfo.lpParameters = parameters_wstring.c_str();                  // Additional parameters
+				shExInfo.lpDirectory = working_directory;
+				shExInfo.nShow = start_show ? SW_SHOW : SW_HIDE;
+				//shExInfo.nShow = SW_HIDE;
+				shExInfo.hInstApp = NULL;
+
+				if (start_show)
 				{
-					jsp["enabled"] = false;
+					shExInfo.fMask |= SEE_MASK_NOASYNC;
+				}
+
+				if (ShellExecuteEx(&shExInfo))
+				{
+					if (not_host_by_commandtrayhost)
+					{
+						jsp["enabled"] = false;
+						return;
+					}
+					DWORD pid = GetProcessId(shExInfo.hProcess);
+					LOGMESSAGE(L"ShellExecuteEx success! pid:%d\n", pid);
+					if (ghJob)
+					{
+						//else
+						{
+							jsp["handle"] = reinterpret_cast<int64_t>(shExInfo.hProcess);
+							jsp["pid"] = static_cast<int64_t>(pid);
+							// current hWnd is always 0. We should call GetHwnd later
+							//size_t num_of_windows = 0;
+							//HWND hWnd = GetHwnd(pi.hProcess, num_of_windows);
+							//LOGMESSAGE(L"%s hWnd:0x%x\n", name.c_str(), hWnd);
+							//jsp["hwnd"] = reinterpret_cast<int64_t>(hWnd);
+							//jsp["win_num"] = static_cast<int>(num_of_windows);
+							jsp["running"] = true;
+							jsp["enabled"] = true;
+							//if (start_show) show_hide_toggle(jsp);
+							// Run as administrator then donot cache
+							//update_cache_enabled_start_show(true, start_show);
+							/*if (enable_cache)
+							{
+								if (false == disable_cache_enabled)
+								{
+									update_cache("enabled", true);
+								}
+								if (false == disable_cache_show)
+								{
+									update_cache("start_show", start_show);
+								}
+							}*/
+						}
+						if (0 == AssignProcessToJobObject(ghJob, shExInfo.hProcess))
+						{
+							LOGMESSAGE(L"ShellExecuteEx failed to AssignProcessToJobObject, errorcode %d\n", GetLastError());
+							// prompt when no privileged to run a executable file with UAC requirement manifest
+							/*MessageBox(NULL,
+								L"Could not AssignProcessToObject. If not show up, you maybe need to kill the process by TaskManager",
+								L"UIDP Error",
+								MB_ICONWARNING
+							);*/
+							ShowTrayIcon(
+								isZHCN ? (name + L"\n因UIDP限制，AssignProcessToObject失败，程序现在不受CommandTrayHost控制，你需要手动关掉它。").c_str()
+								: (name + L"\n" + utf8_to_wstring(translate("Could not AssignProcessToObject. If not show up, you maybe need to kill the process by TaskManager."))).c_str()
+								, NIM_MODIFY
+							);
+						}
+					}
+					//WaitForSingleObject(shExInfo.hProcess, INFINITE);
+					//CloseHandle(shExInfo.hProcess);
 					return;
 				}
-				DWORD pid = GetProcessId(shExInfo.hProcess);
-				LOGMESSAGE(L"ShellExecuteEx success! pid:%d\n", pid);
-				if (ghJob)
+				else
 				{
-					//else
-					{
-						jsp["handle"] = reinterpret_cast<int64_t>(shExInfo.hProcess);
-						jsp["pid"] = static_cast<int64_t>(pid);
-						// current hWnd is always 0. We should call GetHwnd later
-						//size_t num_of_windows = 0;
-						//HWND hWnd = GetHwnd(pi.hProcess, num_of_windows);
-						//LOGMESSAGE(L"%s hWnd:0x%x\n", name.c_str(), hWnd);
-						//jsp["hwnd"] = reinterpret_cast<int64_t>(hWnd);
-						//jsp["win_num"] = static_cast<int>(num_of_windows);
-						jsp["running"] = true;
-						jsp["enabled"] = true;
-						//if (start_show) show_hide_toggle(jsp);
-						// Run as administrator then donot cache
-						//update_cache_enabled_start_show(true, start_show);
-						/*if (enable_cache)
-						{
-							if (false == disable_cache_enabled)
-							{
-								update_cache("enabled", true);
-							}
-							if (false == disable_cache_show)
-							{
-								update_cache("start_show", start_show);
-							}
-						}*/
-					}
-					if (0 == AssignProcessToJobObject(ghJob, shExInfo.hProcess))
-					{
-						LOGMESSAGE(L"ShellExecuteEx failed to AssignProcessToJobObject, errorcode %d\n", GetLastError());
-						// prompt when no privileged to run a executable file with UAC requirement manifest
-						/*MessageBox(NULL,
-							L"Could not AssignProcessToObject. If not show up, you maybe need to kill the process by TaskManager",
-							L"UIDP Error",
-							MB_ICONWARNING
-						);*/
-						ShowTrayIcon(
-							isZHCN ? (name + L"\n因UIDP限制，AssignProcessToObject失败，程序现在不受CommandTrayHost控制，你需要手动关掉它。").c_str()
-							: (name + L"\n" + utf8_to_wstring(translate("Could not AssignProcessToObject. If not show up, you maybe need to kill the process by TaskManager."))).c_str()
-							, NIM_MODIFY
-						);
-					}
+					//MessageBox(NULL, L"User rejected UAC prompt.", L"Msg", MB_OK | MB_ICONSTOP);
+					LOGMESSAGE(L"User rejected UAC prompt.\n");
 				}
-				//WaitForSingleObject(shExInfo.hProcess, INFINITE);
-				//CloseHandle(shExInfo.hProcess);
-				return;
-			}
-			else
-			{
-				//MessageBox(NULL, L"User rejected UAC prompt.", L"Msg", MB_OK | MB_ICONSTOP);
-				LOGMESSAGE(L"User rejected UAC prompt.\n");
 			}
 		}
 		if (!not_host_by_commandtrayhost)
@@ -3527,9 +3548,12 @@ void unregisterhotkey_killtimer_all()
 
 void kill_all(bool is_exit/* = true*/, int exclusion_id)
 {
-	static int volatile atomic_variable_singlton = 0;
-	if (atomic_variable_singlton)return;
-	atomic_variable_singlton = 1;
+	static std::atomic<bool> atomic_variable_singlton{ false };
+	if (atomic_variable_singlton.exchange(true))return;
+	struct AtomicFlagGuard {
+		std::atomic<bool>& flag;
+		~AtomicFlagGuard() { flag.store(false); }
+	} atomic_guard{ atomic_variable_singlton };
 #ifdef _DEBUG
 	std::ofstream o("kill_all.txt");
 	o << "ok!" << std::endl;
@@ -3632,5 +3656,4 @@ void kill_all(bool is_exit/* = true*/, int exclusion_id)
 	{
 		flush_cache(/*is_exit*/);
 	}
-	atomic_variable_singlton = 0;
 }

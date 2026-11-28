@@ -56,8 +56,8 @@ bool keep_update_history;
 
 bool enable_dock;
 
-int volatile atom_variable_for_config;
-int volatile atom_variable_for_updater;
+std::atomic<int> atom_variable_for_config{ 0 };
+std::atomic<int> atom_variable_for_updater{ 0 };
 bool cachefile_invalid;
 
 // during loading configuration file in configure_reader
@@ -185,7 +185,7 @@ BOOL ShowTrayIcon(LPCWSTR lpszProxy, DWORD dwMessage)
 
 	nid.hIcon = (hIcon == NULL) ? LoadIcon(hInst, (LPCTSTR)IDI_SMALL) : hIcon;
 
-	nid.uTimeout = 3 * 1000 | NOTIFYICON_VERSION;
+	nid.uTimeout = 3 * 1000;
 	//lstrcpy(nid.szInfoTitle, szTitle);
 	assert(sizeof(nid.szInfoTitle) == 64 * sizeof(WCHAR));
 	//assert(1 == 2);
@@ -241,7 +241,7 @@ BOOL ShowTrayIcon(LPCWSTR lpszProxy, DWORD dwMessage)
 
 BOOL DeleteTrayIcon()
 {
-	NOTIFYICONDATA nid;
+	NOTIFYICONDATA nid = {};
 	nid.cbSize = (DWORD)sizeof(NOTIFYICONDATA);
 	nid.hWnd = hWnd;
 	nid.uID = NID_UID;
@@ -723,6 +723,10 @@ BOOL ExecCmdline()
 	si.dwFlags = STARTF_USESHOWWINDOW;
 	si.wShowWindow = SW_HIDE;
 	BOOL bRet = CreateProcess(NULL, szCommandLine, NULL, NULL, FALSE, CREATE_BREAKAWAY_FROM_JOB, NULL, NULL, &si, &pi);
+	if (!bRet && GetLastError() == ERROR_ACCESS_DENIED)
+	{
+		bRet = CreateProcess(NULL, szCommandLine, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+	}
 	if (bRet)
 	{
 #ifdef _DEBUG
@@ -1121,7 +1125,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 						if (nID == WM_HOTKEY_ADD_ALPHA || nID == WM_HOTKEY_MINUS_ALPHA)
 						{
 							BYTE alpha = 255;
-							if (0 == (dwExStyle | WS_EX_LAYERED))
+							if (0 == (dwExStyle & WS_EX_LAYERED))
 							{
 								SetWindowLong(cur_hwnd, GWL_EXSTYLE, dwExStyle | WS_EX_LAYERED);
 							}
@@ -1436,14 +1440,14 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 	//start update thread
 	if (auto_update)
 	{
-		assert(atom_variable_for_updater == 0);
+		assert(atom_variable_for_updater.load() == 0);
 		HANDLE updater_thread = NULL;
 		UpdaterChecker(UPDATE_URL, updater_thread);
 		if (updater_thread)CloseHandle(updater_thread);
 	}
 	else
 	{
-		atom_variable_for_updater = -1; // click on menu item `Check Update ...` to prompt Messagebox when no new version found!
+		atom_variable_for_updater.store(-1); // click on menu item `Check Update ...` to prompt Messagebox when no new version found!
 	}
 
 	//hot reloading

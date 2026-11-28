@@ -16,21 +16,20 @@ DWORD WINAPI WatchDirectory(LPVOID lpParam)
 		FALSE,                         // do not watch subtree 
 		FILE_NOTIFY_CHANGE_LAST_WRITE); // watch file name changes 
 
-	if (dwChangeHandles == INVALID_HANDLE_VALUE)
+	if (dwChangeHandles == INVALID_HANDLE_VALUE || dwChangeHandles == NULL)
 	{
-		//printf("\n ERROR: FindFirstChangeNotification function failed.\n");
-		//ExitProcess(GetLastError());
 		return GetLastError();
 	}
 
-	// Make a final validation check on our handles.
-
-	if (dwChangeHandles == NULL)
-	{
-		//printf("\n ERROR: Unexpected NULL from FindFirstChangeNotification.\n");
-		//ExitProcess(GetLastError());
-		return GetLastError();
-	}
+	struct ChangeNotificationGuard {
+		HANDLE handle;
+		~ChangeNotificationGuard() {
+			if (handle != INVALID_HANDLE_VALUE && handle != NULL)
+			{
+				FindCloseChangeNotification(handle);
+			}
+		}
+	} change_guard{ dwChangeHandles };
 
 	// Change notification is set. Now wait on both notification 
 	// handles and refresh accordingly. 
@@ -54,14 +53,11 @@ DWORD WINAPI WatchDirectory(LPVOID lpParam)
 			//is_cache_not_expired(true, true);
 			Sleep(200); // wait a little while for windows finish writing files to disk. Otherwise, there will be multiple timestamp
 			extern HWND hWnd;
-			SendMessage(hWnd, WM_COMMAND, WM_TASKBARNOTIFY_MENUITEM_CHECK_CACHEVALID, NULL);
+			PostMessage(hWnd, WM_COMMAND, WM_TASKBARNOTIFY_MENUITEM_CHECK_CACHEVALID, NULL);
 			Sleep(300);
-			//PostMessage(hWnd, WM_COMMAND, WM_TASKBARNOTIFY_MENUITEM_CHECK_CACHEVALID, NULL);
 			if (FindNextChangeNotification(dwChangeHandles) == FALSE)
 			{
 				return GetLastError();
-				//printf("\n ERROR: FindNextChangeNotification function failed.\n");
-				//ExitProcess(GetLastError());
 			}
 			break;
 

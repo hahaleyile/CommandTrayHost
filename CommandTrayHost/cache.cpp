@@ -37,7 +37,7 @@ bool get_filetime(PCWSTR const filename, FILETIME& file_write_timestamp)
 	HANDLE json_hFile = CreateFile(filename, GENERIC_READ,
 		FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
 		FILE_ATTRIBUTE_NORMAL, NULL);
-	if (!json_hFile)return false;
+	if (json_hFile == INVALID_HANDLE_VALUE || json_hFile == NULL)return false;
 	bool ret = true;
 	if (!GetFileTime(json_hFile, NULL, NULL, &file_write_timestamp))ret = false;
 	CloseHandle(json_hFile);
@@ -117,10 +117,9 @@ int is_cache_not_expired2()
 
 bool is_config_changed()
 {
-	extern int volatile atom_variable_for_config;
+	extern std::atomic<int> atom_variable_for_config;
 	//static int atom_variable = 0;
-	if (atom_variable_for_config)return false;
-	atom_variable_for_config = 1;
+	if (atom_variable_for_config.exchange(1) != 0)return false;
 	//Sleep(200); // wait a little while for windows finish writing files to disk. Otherwise, there will be multiple timestamp
 	extern FILETIME config_last_timestamp;
 	LOGMESSAGE(L"dwLowDateTime:%d dwHighDateTime:%d\n", config_last_timestamp.dwLowDateTime, config_last_timestamp.dwHighDateTime);
@@ -134,13 +133,17 @@ bool is_config_changed()
 			return true;
 		}
 	}
-	atom_variable_for_config = 0;
+	atom_variable_for_config.store(0);
 	return false;
 }
 
 bool reload_config()
 {
-	extern int volatile atom_variable_for_config;
+	extern std::atomic<int> atom_variable_for_config;
+	struct ConfigGuard {
+		std::atomic<int>& flag;
+		~ConfigGuard() { flag.store(0); }
+	} config_guard{ atom_variable_for_config };
 	//static int atom_variable = 0;
 	//if (atom_variable)return false;
 	//atom_variable = 1;
@@ -148,7 +151,6 @@ bool reload_config()
 	if (global_stat == nullptr)
 	{
 		LOGMESSAGE(L"global_stat is nullptr\n");
-		atom_variable_for_config = 0;
 		return false;
 	}
 	assert(conform_cache_expire);
@@ -176,7 +178,6 @@ bool reload_config()
 		}
 		if (IDCANCEL == result)
 		{
-			atom_variable_for_config = 0;
 			return true;
 		}
 
@@ -200,14 +201,12 @@ bool reload_config()
 		extern HICON gHicon;
 		if (NULL == init_global(ghJob, gHicon))
 		{
-			atom_variable_for_config = 0;
 			return false;
 		}
 		start_all(ghJob);
 		DeleteTrayIcon();
 		ShowTrayIcon(CONFIG_FILENAMEW L" has been reloaded.", NIM_ADD);
 	}
-	atom_variable_for_config = 0;
 	return true;
 }
 
@@ -268,7 +267,7 @@ rapidjson::SizeType get_cache_index(
 		type = 2;
 		for (rapidjson::SizeType i = idx; i < cache_size; i++)
 		{
-			auto& d_cache_config_i_ref = (*d_cache_configs)[idx];
+			auto& d_cache_config_i_ref = (*d_cache_configs)[i];
 			//assert(d_cache_config_i_ref.HasMember("name"));
 			if (d_cache_config_i_ref.HasMember("name") && d_cache_config_i_ref["name"] == cache_name)
 			{
@@ -277,7 +276,7 @@ rapidjson::SizeType get_cache_index(
 		}
 		if (idx)for (rapidjson::SizeType i = 0; i < idx; i++)
 		{
-			auto& d_cache_config_i_ref = (*d_cache_configs)[idx];
+			auto& d_cache_config_i_ref = (*d_cache_configs)[i];
 			//assert(d_cache_config_i_ref.HasMember("name"));
 			if (d_cache_config_i_ref.HasMember("name") && d_cache_config_i_ref["name"] == cache_name)
 			{

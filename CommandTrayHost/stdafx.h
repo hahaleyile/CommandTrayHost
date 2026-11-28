@@ -41,6 +41,7 @@
 
 #include <fstream>
 #include <iomanip>
+#include <atomic>
 //#include <deque>
 #include <codecvt>
 

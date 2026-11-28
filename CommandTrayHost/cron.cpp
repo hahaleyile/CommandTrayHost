@@ -89,7 +89,7 @@ void crontab_log(const nlohmann::json& jsp_crontab_config,
 		idx = strftime(buffer, ARRAYSIZE(buffer), "%Y-%m-%d %H:%M:%S ", &t1);
 		if (is_crontab_trigger_msg)
 		{
-			printf_to_bufferA(buffer, buffer_len - idx, idx,
+			printf_to_bufferA(buffer, buffer_len, idx,
 				"[%s] [%s] [left count: %d] [%s]",
 				name,
 				log_msg,
@@ -97,16 +97,16 @@ void crontab_log(const nlohmann::json& jsp_crontab_config,
 				//log_count == 0 ? " infinite" : "",
 				cron_msg
 			);
-			if (time_next)
+			if (time_next && idx < ARRAYSIZE(buffer))
 			{
 				localtime_s(&t1, &time_next);
-				len = strftime(buffer + idx, ARRAYSIZE(buffer), " %Y-%m-%d %H:%M:%S ", &t1);
+				len = strftime(buffer + idx, ARRAYSIZE(buffer) - idx, " %Y-%m-%d %H:%M:%S ", &t1);
 				idx += len;
 			}
 		}
 		else
 		{
-			printf_to_bufferA(buffer, buffer_len - idx, idx,
+			printf_to_bufferA(buffer, buffer_len, idx,
 				"[%s] [%s] [%s]",
 				name,
 				log_msg,
@@ -120,7 +120,7 @@ void crontab_log(const nlohmann::json& jsp_crontab_config,
 		{
 			rotate_file(crontab_log_filename_w.c_str());
 		}
-		std::ofstream o_log(crontab_log_filename.c_str(), std::ios_base::app | std::ios_base::out);
+		std::ofstream o_log(crontab_log_filename_w.c_str(), std::ios_base::app | std::ios_base::out);
 		o_log << buffer << std::endl;
 	}
 }
@@ -298,8 +298,11 @@ void handle_crontab(size_t idx)
 
 			log_count = -1;
 			// *_stop
+			const char* stop_suffix = "_stop";
+			const size_t stop_suffix_len = sizeof("_stop") - 1;
 			size_t crontab_method_len = crontab_method.length();
-			if (crontab_method.compare(crontab_method_len - ARRAYSIZE("_stop"), ARRAYSIZE("_stop"), "_stop") == 0)
+			if (crontab_method_len >= stop_suffix_len &&
+				crontab_method.compare(crontab_method_len - stop_suffix_len, stop_suffix_len, stop_suffix) == 0)
 			{
 				config_i_ref["enabled"] = true;
 				disable_enable_menu(config_i_ref, ghJob);

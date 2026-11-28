@@ -17,7 +17,7 @@
 
 #endif
 
-extern int volatile atom_variable_for_updater;
+extern std::atomic<int> atom_variable_for_updater;
 //extern bool auto_update;
 extern bool skip_prerelease;
 extern bool keep_update_history;
@@ -30,56 +30,57 @@ bool unzip(BSTR source, BSTR dest)
 	//BSTR dest = L"C:\\test\\\0\0"; // Currently it is assumed that the there exist Folder "Test" in C:
 
 	HRESULT          hResult;
-	IShellDispatch *pISD;
+	IShellDispatch *pISD = NULL;
 	Folder                *pToFolder = NULL;
 	VARIANT          vDir, vFile, vOpt;
 
-	bool ret;
+	bool ret = false;
 
 	hResult = CoCreateInstance(CLSID_Shell, NULL, CLSCTX_INPROC_SERVER, IID_IShellDispatch, (void **)&pISD);
 
-	if (SUCCEEDED(hResult))
+	if (SUCCEEDED(hResult) && pISD != NULL)
 	{
 		VariantInit(&vDir);
 		vDir.vt = VT_BSTR;
 		vDir.bstrVal = dest;//L"C:\\test.zip\\\0\0";
 		hResult = pISD->NameSpace(vDir, &pToFolder);
 
-		if (SUCCEEDED(hResult))
+		if (SUCCEEDED(hResult) && pToFolder != NULL)
 		{
 			Folder *pFromFolder = NULL;
 
 			VariantInit(&vFile);
 			vFile.vt = VT_BSTR;
 			vFile.bstrVal = source;//L"C:\\test.txt";
-			pISD->NameSpace(vFile, &pFromFolder);
-			FolderItems *fi = NULL;
-			pFromFolder->Items(&fi);
-			VariantInit(&vOpt);
-			vOpt.vt = VT_I4;
-			vOpt.lVal = FOF_NO_UI;//4; // Do not display a progress dialog box
+			hResult = pISD->NameSpace(vFile, &pFromFolder);
+			if (SUCCEEDED(hResult) && pFromFolder != NULL)
+			{
+				FolderItems *fi = NULL;
+				hResult = pFromFolder->Items(&fi);
+				if (SUCCEEDED(hResult) && fi != NULL)
+				{
+					VariantInit(&vOpt);
+					vOpt.vt = VT_I4;
+					vOpt.lVal = FOF_NO_UI;//4; // Do not display a progress dialog box
 
-			// Creating a new Variant with pointer to FolderItems to be copied
-			VARIANT newV;
-			VariantInit(&newV);
-			newV.vt = VT_DISPATCH;
-			newV.pdispVal = fi;
-			hResult = pToFolder->CopyHere(newV, vOpt);
-			Sleep(1000);
-			pFromFolder->Release();
+					// Creating a new Variant with pointer to FolderItems to be copied
+					VARIANT newV;
+					VariantInit(&newV);
+					newV.vt = VT_DISPATCH;
+					newV.pdispVal = fi;
+					hResult = pToFolder->CopyHere(newV, vOpt);
+					if (SUCCEEDED(hResult))
+					{
+						Sleep(1000);
+						ret = true;
+					}
+					fi->Release();
+				}
+				pFromFolder->Release();
+			}
 			pToFolder->Release();
-			ret = true;
-		}
-		else
-		{
-			ret = false;
 		}
 		pISD->Release();
-
-	}
-	else
-	{
-		ret = false;
 	}
 	return ret;
 }
@@ -91,9 +92,8 @@ struct ComInit
 	int ret;
 	int last_atom_updater;
 	//char * _buffer;
-	ComInit(/*char* &buffer,const int size_of_buffer*/) : hr(::CoInitialize(nullptr)), ret(0), last_atom_updater(atom_variable_for_updater)
+	ComInit(/*char* &buffer,const int size_of_buffer*/) : hr(::CoInitialize(nullptr)), ret(0), last_atom_updater(atom_variable_for_updater.exchange(1))
 	{
-		atom_variable_for_updater = 1;
 		//buffer = new char[size_of_buffer];
 		//_buffer = buffer;
 		LOGMESSAGE(L"CoInitialize\n");
@@ -147,7 +147,7 @@ struct ComInit
 				msg_prompt((L"Updater error code: " + std::to_wstring(ret)).c_str(), L"Update error!");
 			}
 		}
-		atom_variable_for_updater = -1;
+		atom_variable_for_updater.store(-1);
 		//delete[] _buffer;
 		LOGMESSAGE(L"CoUninitialize\n");
 	}
@@ -264,12 +264,21 @@ DWORD WINAPI CheckGithub(LPVOID lpParam)
 					assets_name = utf8_to_wstring(j.at("assets").at(0).at("name").get<std::string>());
 					prerelease = j.at("prerelease");
 					std::string body_A = j.at("body").get<std::string>();
-					auto pos_st = body_A.find(isZHCN ? "<--zh-CN-->" : "<--en-US-->");
-					auto pos_ed = body_A.find(isZHCN ? "<++zh-CN++>" : "<++en-US++>");
+					const char* start_tag = isZHCN ? "<--zh-CN-->" : "<--en-US-->";
+					const char* end_tag = isZHCN ? "<++zh-CN++>" : "<++en-US++>";
+					auto pos_st = body_A.find(start_tag);
+					auto pos_ed = body_A.find(end_tag);
 					if (pos_st != std::string::npos && pos_ed != std::string::npos)
 					{
-						int offset = ARRAYSIZE("<--zh-CN-->") + 1;
-						body_A = body_A.substr(pos_st + offset, pos_ed - pos_st - offset);
+						size_t start_pos = pos_st + strlen(start_tag);
+						while (start_pos < pos_ed && (body_A[start_pos] == '\r' || body_A[start_pos] == '\n'))
+						{
+							start_pos++;
+						}
+						if (pos_ed > start_pos)
+						{
+							body_A = body_A.substr(start_pos, pos_ed - start_pos);
+						}
 					}
 					body = utf8_to_wstring(body_A);
 				}
@@ -393,18 +402,19 @@ DWORD WINAPI CheckGithub(LPVOID lpParam)
 						extern TCHAR szPathToExe[MAX_PATH * 10];
 						PCWSTR exe_name_pointer = wcsrchr(szPathToExe, L'\\');
 						LOGMESSAGE(L"exe_name_pointer: %s\n", exe_name_pointer);
-						if (StrCmp(exe_name_pointer + 1, L"CommandTrayHost.exe") == 0)
+						if (exe_name_pointer != NULL && StrCmp(exe_name_pointer + 1, L"CommandTrayHost.exe") == 0)
 						{
-							if (TRUE == PathFileExists(UPDATE_TEMP_DIR L"\\CommandTrayHost.exe"))
+							PCWSTR backup_exe = UPDATE_TEMP_DIR L"\\CommandTrayHost-" VERSION_NUMS L".exe";
+							if (TRUE == PathFileExists(backup_exe))
 							{
-								DeleteFile(UPDATE_TEMP_DIR L"\\CommandTrayHost-" VERSION_NUMS L".exe");
+								DeleteFile(backup_exe);
 							}
-							MoveFile(L"CommandTrayHost.exe", UPDATE_TEMP_DIR L"\\CommandTrayHost-" VERSION_NUMS L".exe");
-							MoveFile(UPDATE_TEMP_DIR L"\\" FOLDER_NAME L"\\CommandTrayHost.exe", L"CommandTrayHost.exe");
+							MoveFileEx(L"CommandTrayHost.exe", backup_exe, MOVEFILE_REPLACE_EXISTING);
+							MoveFileEx(UPDATE_TEMP_DIR L"\\" FOLDER_NAME L"\\CommandTrayHost.exe", L"CommandTrayHost.exe", MOVEFILE_REPLACE_EXISTING);
 						}
 						else
 						{
-							msg_prompt("Update download and unzip done.\n\n"
+							msg_prompt(L"Update download and unzip done.\n\n"
 								L"Filename is not CommandTrayHost.exe,"
 								L" you need to copy and rename by hand",
 								L"update error",
@@ -430,14 +440,12 @@ DWORD WINAPI CheckGithub(LPVOID lpParam)
 
 BOOL UpdaterChecker(PWSTR lpUrl, HANDLE &hThread)
 {
-
-	static int volatile atom_variable_for_msg = 0;
-	if (atom_variable_for_updater > 0)
+	static std::atomic<bool> atom_variable_for_msg{ false };
+	if (atom_variable_for_updater.load() > 0)
 	{
-		if (atom_variable_for_msg == 0) {
-			atom_variable_for_msg = 1;
+		if (!atom_variable_for_msg.exchange(true)) {
 			msg_prompt(L"Updater is already running!", L"Updater is running");
-			atom_variable_for_msg = 0;
+			atom_variable_for_msg.store(false);
 		}
 		return TRUE;
 	}

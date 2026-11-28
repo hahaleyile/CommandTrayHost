@@ -176,6 +176,10 @@ std::string u16string_to_utf8(const std::u16string& str)
 
 bool printf_to_bufferA(char* dst, size_t max_len, size_t& cursor, PCSTR fmt, ...)
 {
+	if (!dst || cursor >= max_len)
+	{
+		return false;
+	}
 	va_list args;
 	va_start(args, fmt);
 	HRESULT hr = StringCchVPrintfA(
@@ -212,6 +216,7 @@ char ascii_toupper_char(const char c) {
 
 int str_icmp(const char*s1, const char*s2)
 {
+	if (!s1 || !s2)return (s1 == s2) ? 0 : (s1 ? 1 : -1);
 	for (int i = 0; /*s1[i] != 0 &&*/ s2[i] != 0; i++)
 	{
 		char c1 = ascii_toupper_char(s1[i]), c2 = ascii_toupper_char(s2[i]);
@@ -523,7 +528,7 @@ BOOL get_alpha(HWND hwnd, BYTE& alpha, bool no_exstyle_return)
 {
 	alpha = 0;
 	DWORD dwExStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
-	if ((dwExStyle | WS_EX_LAYERED) == 0)
+	if ((dwExStyle & WS_EX_LAYERED) == 0)
 	{
 		if (no_exstyle_return)return FALSE;
 		SetWindowLong(hwnd, GWL_EXSTYLE, dwExStyle | WS_EX_LAYERED);
