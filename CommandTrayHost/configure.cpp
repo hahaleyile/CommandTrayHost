@@ -103,6 +103,7 @@ static void stop_task_process(size_t task_idx, nlohmann::json& jsp, bool is_upda
 			rt->logSession->AppendSystemLine(L"[CommandTrayHost] Process stopped.");
 		}
 	}
+	set_task_log_running(task_idx, false);
 }
 
 bool initial_configure()
@@ -1004,6 +1005,7 @@ rapidjson::SizeType configure_reader(std::string& out)
 			return true;
 		}, },
 		{ "log_file", iStringType, true, lambda_remove_empty_string, },
+		{ "log_group", iStringType, true, lambda_remove_empty_string, },
 		{ "log_max_size_mb", iNumberType, true, [](Value& val, PCSTR name)->bool {
 			return val[name].GetDouble() > 0.0;
 		}, },
@@ -1393,6 +1395,40 @@ rapidjson::SizeType configure_reader(std::string& out)
 		{ "global_hotkey_alpha_step", iIntType, true, [](const Value& val,PCSTR name)->bool {
 			global_hotkey_alpha_step = val[name].GetInt();
 			if (global_hotkey_alpha_step < 1 || global_hotkey_alpha_step>255)return false;
+			return true;
+		} },
+		{ "log_groups", iObjectType, true, [&lambda_check_position_size, &lambda_check_alpha](Value& val, PCSTR name)->bool {
+			const RapidJsonObjectChecker log_group_items[] = {
+				{ "alpha", iIntType, true, lambda_check_alpha },
+				{ "topmost", iBoolType, true, nullptr },
+				{ "position", iArrayType, true, lambda_check_position_size },
+				{ "size", iArrayType, true, lambda_check_position_size },
+			};
+			auto& groupsObj = val[name];
+			for (auto it = groupsObj.MemberBegin(); it != groupsObj.MemberEnd(); ++it)
+			{
+				std::wstring groupNameW = utf8_to_wstring(it->name.GetString());
+				if (!it->value.IsObject())
+				{
+					msg_prompt(
+						(L"log_groups[\"" + groupNameW + L"\"] must be an object!").c_str(),
+						L"log_groups Type Error",
+						MB_OK | MB_ICONERROR
+					);
+					return false;
+				}
+				if (!check_rapidjson_object(
+					it->value,
+					log_group_items,
+					ARRAYSIZE(log_group_items),
+					L": One of log_groups position/size/topmost/alpha settings has a type or range error!",
+					L"log_groups Type Error",
+					groupNameW.c_str(),
+					false))
+				{
+					return false;
+				}
+			}
 			return true;
 		} },
 
@@ -2635,6 +2671,7 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 					is_show = false;
 				}
 				itm["enabled"] = false;
+				set_task_log_running(static_cast<size_t>(i), false);
 
 				is_running = false;
 				is_enabled = false;
@@ -2656,25 +2693,12 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 		bool has_builtin_log = false;
 		if (use_builtin_console)
 		{
-			TaskRuntime* rt = get_task_runtime(static_cast<size_t>(i));
-			if (rt && rt->logSession)
+			has_builtin_log = has_task_viewer_or_log(static_cast<size_t>(i));
+			bool activeAndVis = is_task_viewer_active_and_visible(static_cast<size_t>(i));
+			if (is_show != activeAndVis)
 			{
-				has_builtin_log = rt->logSession->HasContent() || (rt->logSession->GetViewerHwnd() != NULL);
-				HWND vHwnd = rt->logSession->GetViewerHwnd();
-				if (vHwnd != NULL)
-				{
-					bool vis = IsWindowVisible(vHwnd) != FALSE;
-					if (is_show != vis)
-					{
-						itm["show"] = vis;
-						is_show = vis;
-					}
-				}
-				else
-				{
-					is_show = false;
-					itm["show"] = false;
-				}
+				itm["show"] = activeAndVis;
+				is_show = activeAndVis;
 			}
 		}
 
@@ -3105,14 +3129,16 @@ void create_process(
 					session->AppendSystemLine(banner);
 					session->AttachPipe(hPipeRead);
 					hPipeRead = NULL;
-					bool keepVisible = start_show || (session->GetViewerHwnd() != NULL && IsWindowVisible(session->GetViewerHwnd()));
+					set_task_log_running(task_idx, true);
+					LogViewerWindow* existingViewer = get_task_viewer_window(task_idx);
+					bool keepVisible = start_show || (existingViewer != nullptr && existingViewer->IsVisible());
 					if (keepVisible)
 					{
 						show_hide_task_log_viewer(task_idx, jsp, true);
 					}
 					else
 					{
-						HWND vHwnd = session->GetViewerHwnd();
+						HWND vHwnd = existingViewer ? existingViewer->GetHwnd() : NULL;
 						jsp["hwnd"] = reinterpret_cast<int64_t>(vHwnd);
 						jsp["win_num"] = vHwnd ? 1 : 0;
 						jsp["show"] = false;
@@ -3414,21 +3440,33 @@ BOOL hide_current_window(HWND hwnd)
 
 void hideshow_all(bool is_hideall)
 {
+	std::unordered_set<LogViewerWindow*> visited_viewers;
 	cache_config_cursor = 0;
 	for (auto& itm : (*global_configs_pointer))
 	{
 		if (itm.value("use_builtin_console", false))
 		{
-			TaskRuntime* rt = get_task_runtime(static_cast<size_t>(cache_config_cursor));
-			bool hasViewerOrRunning = itm["running"].get<bool>() || (rt && rt->logSession && rt->logSession->GetViewerHwnd() != NULL);
-			if (hasViewerOrRunning)
+			size_t idx = static_cast<size_t>(cache_config_cursor);
+			LogViewerWindow* viewer = is_hideall ? get_task_viewer_window(idx) : ensure_task_viewer_window(idx, itm);
+			if (viewer != nullptr && visited_viewers.count(viewer) == 0)
 			{
-				bool is_show = (rt && rt->logSession && rt->logSession->GetViewerHwnd() != NULL)
-					? (IsWindowVisible(rt->logSession->GetViewerHwnd()) != FALSE)
-					: itm["show"].get<bool>();
-				if (is_show == is_hideall)
+				bool hasViewerOrRunning = itm["running"].get<bool>() || has_task_viewer_or_log(idx);
+				if (hasViewerOrRunning)
 				{
-					show_hide_task_log_viewer(static_cast<size_t>(cache_config_cursor), itm, !is_show);
+					bool is_show = viewer->IsVisible();
+					if (is_show == is_hideall)
+					{
+						visited_viewers.insert(viewer);
+						if (!is_hideall && viewer->IsGrouped())
+						{
+							// Prefer showing a currently running tab inside the group.
+							toggle_task_log_viewer(idx, itm, false);
+						}
+						else
+						{
+							show_hide_task_log_viewer(idx, itm, !is_show);
+						}
+					}
 				}
 			}
 			cache_config_cursor++;
@@ -3462,17 +3500,27 @@ void hideshow_all(bool is_hideall)
 
 void left_click_toggle()
 {
+	std::unordered_set<LogViewerWindow*> visited_viewers;
 	auto& jsps = (*global_configs_pointer);
 	for (auto& m : *global_left_click_pointer)
 	{
 		int idx = m;
-		bool canToggle = (true == jsps[idx]["running"]);
-		if (!canToggle && jsps[idx].value("use_builtin_console", false))
+		if (jsps[idx].value("use_builtin_console", false))
 		{
-			TaskRuntime* rt = get_task_runtime(static_cast<size_t>(idx));
-			canToggle = (rt && rt->logSession && (rt->logSession->HasContent() || rt->logSession->GetViewerHwnd() != NULL));
+			size_t uIdx = static_cast<size_t>(idx);
+			if (jsps[idx]["running"].get<bool>() || has_task_viewer_or_log(uIdx))
+			{
+				LogViewerWindow* viewer = ensure_task_viewer_window(uIdx, jsps[idx]);
+				if (viewer != nullptr && visited_viewers.count(viewer) == 0)
+				{
+					visited_viewers.insert(viewer);
+					cache_config_cursor = idx;
+					toggle_task_log_viewer(uIdx, jsps[idx], false);
+				}
+			}
+			continue;
 		}
-		if (canToggle)
+		if (true == jsps[idx]["running"])
 		{
 			cache_config_cursor = idx;
 			show_hide_toggle(jsps[idx]);
@@ -3551,15 +3599,11 @@ void show_hide_toggle(nlohmann::json& jsp)
 	if (jsp.value("use_builtin_console", false))
 	{
 		size_t task_idx = find_config_index(jsp);
-		TaskRuntime* rt = get_task_runtime(task_idx);
-		bool currentlyVisible = (rt && rt->logSession && rt->logSession->GetViewerHwnd() != NULL)
-			? (IsWindowVisible(rt->logSession->GetViewerHwnd()) != FALSE)
-			: false;
-		if (!jsp["running"].get<bool>() && !(rt && rt->logSession && (rt->logSession->HasContent() || rt->logSession->GetViewerHwnd() != NULL)))
+		if (!jsp["running"].get<bool>() && !has_task_viewer_or_log(task_idx))
 		{
 			return;
 		}
-		show_hide_task_log_viewer(task_idx, jsp, !currentlyVisible);
+		toggle_task_log_viewer(task_idx, jsp, true);
 		return;
 	}
 	if (jsp["running"] == false)return;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <map>
 
+extern nlohmann::json global_stat;
 extern nlohmann::json* global_configs_pointer;
 extern HINSTANCE hInst;
 extern HWND hWnd;
@@ -17,6 +18,7 @@ extern TCHAR szPathToExeDir[MAX_PATH * 10];
 namespace
 {
 	std::vector<std::unique_ptr<TaskRuntime>> g_task_runtimes;
+	std::map<std::wstring, std::unique_ptr<LogViewerWindow>> g_group_viewers;
 
 	VOID CALLBACK OnChildProcessExitedCallback(PVOID lpParameter, BOOLEAN /*TimerOrWaitFired*/)
 	{
@@ -57,6 +59,92 @@ namespace
 		});
 		return r;
 	}
+
+	void MergePlacementFromJson(
+		const nlohmann::json& obj,
+		LogViewerPlacement& out,
+		bool& hasTopmost,
+		bool& hasAlpha)
+	{
+		if (!obj.is_object()) return;
+
+		if (!hasTopmost && json_object_has_member(obj, "topmost") && obj["topmost"].is_boolean())
+		{
+			out.topmost = obj["topmost"].get<bool>();
+			hasTopmost = true;
+		}
+		if (!out.usePos && json_object_has_member(obj, "position") && obj["position"].is_array() && obj["position"].size() == 2)
+		{
+			out.x = obj["position"][0].get<int>();
+			out.y = obj["position"][1].get<int>();
+			out.usePos = true;
+		}
+		if (!out.useSize && json_object_has_member(obj, "size") && obj["size"].is_array() && obj["size"].size() == 2)
+		{
+			int cx = obj["size"][0].get<int>();
+			int cy = obj["size"][1].get<int>();
+			if (cx > 0 && cy > 0)
+			{
+				out.cx = cx;
+				out.cy = cy;
+				out.useSize = true;
+			}
+		}
+		if (!hasAlpha && json_object_has_member(obj, "alpha") && obj["alpha"].is_number_integer())
+		{
+			out.alpha = obj["alpha"].get<int>();
+			hasAlpha = true;
+		}
+	}
+
+	LogViewerPlacement ResolveGroupPlacement(const std::wstring& groupNameW, const nlohmann::json& configs)
+	{
+		LogViewerPlacement placement;
+		bool hasTopmost = false;
+		bool hasAlpha = false;
+
+		// Priority 1: top-level global_stat["log_groups"][groupName]
+		if (global_stat.is_object() &&
+			json_object_has_member(global_stat, "log_groups") &&
+			global_stat["log_groups"].is_object())
+		{
+			std::string groupUtf8 = wstring_to_utf8(groupNameW);
+			const auto& lgObj = global_stat["log_groups"];
+			if (json_object_has_member(lgObj, groupUtf8.c_str()))
+			{
+				MergePlacementFromJson(lgObj[groupUtf8], placement, hasTopmost, hasAlpha);
+			}
+		}
+
+		// Priority 2: deterministic fallback to group members in configs declaration order
+		if (configs.is_array())
+		{
+			for (const auto& cfg : configs)
+			{
+				if (!cfg.value("use_builtin_console", false)) continue;
+				std::string cfgGroupUtf8 = cfg.value("log_group", std::string());
+				if (cfgGroupUtf8.empty()) continue;
+				if (utf8_to_wstring(cfgGroupUtf8) != groupNameW) continue;
+				MergePlacementFromJson(cfg, placement, hasTopmost, hasAlpha);
+			}
+		}
+
+		return placement;
+	}
+
+	LogViewerPlacement ResolveTaskOrGroupPlacement(size_t idx, const nlohmann::json& jsp)
+	{
+		TaskRuntime* rt = get_task_runtime(idx);
+		if (rt && !rt->logGroup.empty() && global_configs_pointer)
+		{
+			return ResolveGroupPlacement(rt->logGroup, *global_configs_pointer);
+		}
+		LogViewerPlacement placement;
+		bool hasTopmost = false;
+		bool hasAlpha = false;
+		MergePlacementFromJson(jsp, placement, hasTopmost, hasAlpha);
+		return placement;
+	}
 }
 
 TaskRuntime::~TaskRuntime()
@@ -66,10 +154,13 @@ TaskRuntime::~TaskRuntime()
 		UnregisterWaitEx(hWait, INVALID_HANDLE_VALUE);
 		hWait = NULL;
 	}
+	if (standaloneViewer)
+	{
+		standaloneViewer.reset();
+	}
 	if (logSession)
 	{
 		logSession->StopPipeReader();
-		logSession->DestroyViewer();
 		logSession.reset();
 	}
 	if (hJob != NULL)
@@ -83,30 +174,45 @@ void sync_task_runtimes(const nlohmann::json& configs, bool preserve_existing)
 {
 	if (!configs.is_array()) return;
 	const size_t n = configs.size();
+
 	if (!preserve_existing)
 	{
+		// Destroy grouped viewers first so they unbind from sessions before sessions are destroyed.
+		g_group_viewers.clear();
 		g_task_runtimes.clear();
 		g_task_runtimes.resize(n);
 		for (size_t i = 0; i < n; ++i)
 		{
 			g_task_runtimes[i] = std::make_unique<TaskRuntime>();
 		}
-		return;
 	}
-
-	if (g_task_runtimes.size() > n)
+	else
 	{
-		g_task_runtimes.resize(n);
-	}
-	else if (g_task_runtimes.size() < n)
-	{
-		size_t oldSize = g_task_runtimes.size();
-		g_task_runtimes.resize(n);
-		for (size_t i = oldSize; i < n; ++i)
+		// Unbind all group viewers before resizing g_task_runtimes to avoid dangling session pointers.
+		for (auto& kv : g_group_viewers)
 		{
-			g_task_runtimes[i] = std::make_unique<TaskRuntime>();
+			if (kv.second)
+			{
+				kv.second->SetSessions({});
+			}
+		}
+
+		if (g_task_runtimes.size() > n)
+		{
+			g_task_runtimes.resize(n);
+		}
+		else if (g_task_runtimes.size() < n)
+		{
+			size_t oldSize = g_task_runtimes.size();
+			g_task_runtimes.resize(n);
+			for (size_t i = oldSize; i < n; ++i)
+			{
+				g_task_runtimes[i] = std::make_unique<TaskRuntime>();
+			}
 		}
 	}
+
+	std::map<std::wstring, std::vector<LogSession*>> groupSessions;
 
 	for (size_t i = 0; i < n; ++i)
 	{
@@ -114,29 +220,93 @@ void sync_task_runtimes(const nlohmann::json& configs, bool preserve_existing)
 		{
 			g_task_runtimes[i] = std::make_unique<TaskRuntime>();
 		}
+		TaskRuntime* rt = g_task_runtimes[i].get();
 		const auto& cfg = configs[i];
-		if (!cfg.value("running", false))
+
+		if (preserve_existing && !cfg.value("running", false))
 		{
 			unregister_task_exit_watch(i, true);
 			close_task_job_handle(i);
-			if (g_task_runtimes[i]->logSession)
+			if (rt->logSession)
 			{
-				g_task_runtimes[i]->logSession->StopPipeReader();
+				rt->logSession->StopPipeReader();
+				std::wstring newNameW = utf8_to_wstring(cfg.value("name", std::string()));
+				if (rt->logSession->GetTaskName() != newNameW)
+				{
+					rt->logSession.reset();
+				}
 			}
 		}
-		if (g_task_runtimes[i]->logSession)
+
+		std::string groupUtf8 = cfg.value("log_group", std::string());
+		rt->logGroup = groupUtf8.empty() ? L"" : utf8_to_wstring(groupUtf8);
+
+		const bool useBuiltin = cfg.value("use_builtin_console", false);
+		if (useBuiltin)
 		{
-			std::wstring nameW = utf8_to_wstring(cfg.value("name", std::string()));
-			std::wstring logPath = ResolveLogFilePath(cfg);
-			uint64_t maxBytes = static_cast<uint64_t>(cfg.value("log_max_size_mb", 5.0) * 1024.0 * 1024.0);
-			int maxFiles = cfg.value("log_max_files", 3);
-			g_task_runtimes[i]->logSession->UpdateConfig(nameW, logPath, maxBytes, maxFiles, isZHCN != FALSE);
+			LogSession* session = ensure_task_log_session(i, cfg);
+			if (session)
+			{
+				session->SetRunning(cfg.value("running", false));
+			}
+			if (!rt->logGroup.empty())
+			{
+				// Switched to grouped viewer: discard any standalone window.
+				rt->standaloneViewer.reset();
+				if (session)
+				{
+					groupSessions[rt->logGroup].push_back(session);
+				}
+			}
+			else if (rt->standaloneViewer && session)
+			{
+				rt->standaloneViewer->SetLanguage(isZHCN != FALSE);
+				rt->standaloneViewer->SetSessions({ session });
+				LogViewerPlacement standalonePlacement;
+				bool hasTopmost = false, hasAlpha = false;
+				MergePlacementFromJson(cfg, standalonePlacement, hasTopmost, hasAlpha);
+				rt->standaloneViewer->UpdatePlacementIfChanged(standalonePlacement);
+			}
 		}
+		else
+		{
+			rt->standaloneViewer.reset();
+		}
+	}
+
+	// Remove group viewers that no longer have any members.
+	for (auto it = g_group_viewers.begin(); it != g_group_viewers.end(); )
+	{
+		if (groupSessions.find(it->first) == groupSessions.end())
+		{
+			it = g_group_viewers.erase(it);
+		}
+		else
+		{
+			++it;
+		}
+	}
+
+	// Create or update group viewers with ordered member sessions.
+	for (const auto& kv : groupSessions)
+	{
+		auto& viewerPtr = g_group_viewers[kv.first];
+		if (!viewerPtr)
+		{
+			viewerPtr = std::make_unique<LogViewerWindow>(kv.first, isZHCN != FALSE);
+		}
+		else
+		{
+			viewerPtr->SetLanguage(isZHCN != FALSE);
+		}
+		viewerPtr->SetSessions(kv.second);
+		viewerPtr->UpdatePlacementIfChanged(ResolveGroupPlacement(kv.first, configs));
 	}
 }
 
 void cleanup_all_task_runtimes()
 {
+	g_group_viewers.clear();
 	g_task_runtimes.clear();
 }
 
@@ -297,6 +467,7 @@ void handle_child_process_exited(size_t idx, uint32_t generation)
 	{
 		rt->logSession->AppendSystemLine(L"[CommandTrayHost] " + msg);
 	}
+	set_task_log_running(idx, false);
 
 	ShowTrayIcon(msg.c_str(), NIM_MODIFY);
 }
@@ -322,34 +493,150 @@ LogSession* ensure_task_log_session(size_t idx, const nlohmann::json& jsp)
 	return rt->logSession.get();
 }
 
+void set_task_log_running(size_t idx, bool running)
+{
+	TaskRuntime* rt = get_task_runtime(idx);
+	if (!rt || !rt->logSession) return;
+	if (rt->logSession->IsRunning() == running) return;
+	rt->logSession->SetRunning(running);
+	LogViewerWindow* viewer = get_task_viewer_window(idx);
+	if (viewer)
+	{
+		viewer->RefreshTabLabels();
+	}
+}
+
+LogViewerWindow* get_task_viewer_window(size_t idx)
+{
+	TaskRuntime* rt = get_task_runtime(idx);
+	if (!rt) return nullptr;
+	if (!rt->logGroup.empty())
+	{
+		auto it = g_group_viewers.find(rt->logGroup);
+		return (it != g_group_viewers.end()) ? it->second.get() : nullptr;
+	}
+	return rt->standaloneViewer.get();
+}
+
+LogViewerWindow* ensure_task_viewer_window(size_t idx, const nlohmann::json& jsp)
+{
+	TaskRuntime* rt = get_task_runtime(idx);
+	if (!rt) return nullptr;
+	LogSession* session = ensure_task_log_session(idx, jsp);
+	if (!session) return nullptr;
+
+	if (!rt->logGroup.empty())
+	{
+		auto& viewerPtr = g_group_viewers[rt->logGroup];
+		if (!viewerPtr)
+		{
+			viewerPtr = std::make_unique<LogViewerWindow>(rt->logGroup, isZHCN != FALSE);
+			viewerPtr->SetSessions({ session });
+		}
+		else
+		{
+			const auto& curSessions = viewerPtr->GetSessions();
+			if (std::find(curSessions.begin(), curSessions.end(), session) == curSessions.end())
+			{
+				std::vector<LogSession*> next = curSessions;
+				next.push_back(session);
+				viewerPtr->SetSessions(next);
+			}
+		}
+		return viewerPtr.get();
+	}
+
+	if (!rt->standaloneViewer)
+	{
+		rt->standaloneViewer = std::make_unique<LogViewerWindow>(L"", isZHCN != FALSE);
+		rt->standaloneViewer->SetSessions({ session });
+	}
+	return rt->standaloneViewer.get();
+}
+
+bool is_task_viewer_active_and_visible(size_t idx)
+{
+	TaskRuntime* rt = get_task_runtime(idx);
+	if (!rt || !rt->logSession) return false;
+	LogViewerWindow* viewer = get_task_viewer_window(idx);
+	if (!viewer) return false;
+	return viewer->IsSessionActiveAndVisible(rt->logSession.get());
+}
+
+bool has_task_viewer_or_log(size_t idx)
+{
+	TaskRuntime* rt = get_task_runtime(idx);
+	if (!rt) return false;
+	if (!rt->logGroup.empty())
+	{
+		auto it = g_group_viewers.find(rt->logGroup);
+		if (it != g_group_viewers.end() && it->second)
+		{
+			if (it->second->GetHwnd() != NULL) return true;
+			for (LogSession* s : it->second->GetSessions())
+			{
+				if (s && s->HasContent()) return true;
+			}
+		}
+		return true; // Grouped members can always open the shared group viewer tab.
+	}
+	if (rt->logSession && rt->logSession->HasContent()) return true;
+	return rt->standaloneViewer && rt->standaloneViewer->GetHwnd() != NULL;
+}
+
 void show_hide_task_log_viewer(size_t idx, nlohmann::json& jsp, bool show)
 {
-	LogSession* session = ensure_task_log_session(idx, jsp);
-	if (!session) return;
+	TaskRuntime* rt = get_task_runtime(idx);
+	if (!rt) return;
+	LogViewerWindow* viewer = ensure_task_viewer_window(idx, jsp);
+	if (!viewer) return;
 
-	bool topmost = jsp.value("topmost", false);
-	bool usePos = false;
-	bool useSize = false;
-	int x = 0, y = 0, cx = 0, cy = 0;
-	if (json_object_has_member(jsp, "position") && jsp["position"].is_array() && jsp["position"].size() == 2)
-	{
-		x = jsp["position"][0];
-		y = jsp["position"][1];
-		usePos = true;
-	}
-	if (json_object_has_member(jsp, "size") && jsp["size"].is_array() && jsp["size"].size() == 2)
-	{
-		cx = jsp["size"][0];
-		cy = jsp["size"][1];
-		if (cx > 0 && cy > 0) useSize = true;
-	}
-	int alpha = json_object_has_member(jsp, "alpha") ? jsp["alpha"].get<int>() : -1;
-
-	session->ShowViewer(hInst, hWnd, show, topmost, usePos, x, y, useSize, cx, cy, alpha);
-	HWND vHwnd = session->GetViewerHwnd();
+	LogViewerPlacement placement = ResolveTaskOrGroupPlacement(idx, jsp);
+	viewer->ShowForSession(hInst, hWnd, rt->logSession.get(), show, placement);
+	HWND vHwnd = viewer->GetHwnd();
 	jsp["hwnd"] = reinterpret_cast<int64_t>(vHwnd);
 	jsp["win_num"] = vHwnd ? 1 : 0;
 	jsp["show"] = show && (vHwnd != NULL);
+}
+
+void toggle_task_log_viewer(size_t idx, nlohmann::json& jsp, bool prefer_switch_tab)
+{
+	TaskRuntime* rt = get_task_runtime(idx);
+	if (!rt) return;
+	LogViewerWindow* viewer = ensure_task_viewer_window(idx, jsp);
+	if (!viewer) return;
+
+	const bool visible = viewer->IsVisible();
+	if (visible)
+	{
+		if (prefer_switch_tab && viewer->IsGrouped() && !viewer->IsSessionActiveAndVisible(rt->logSession.get()))
+		{
+			// Shared group window is visible on another tab: switch directly to this task's tab.
+			show_hide_task_log_viewer(idx, jsp, true);
+		}
+		else
+		{
+			show_hide_task_log_viewer(idx, jsp, false);
+		}
+	}
+	else
+	{
+		// When opening a grouped window from left-click, prefer focusing a currently running member tab.
+		size_t targetIdx = idx;
+		if (!prefer_switch_tab && viewer->IsGrouped() && global_configs_pointer && !jsp.value("running", false))
+		{
+			for (size_t i = 0; i < global_configs_pointer->size(); ++i)
+			{
+				TaskRuntime* otherRt = get_task_runtime(i);
+				if (otherRt && otherRt->logGroup == rt->logGroup && (*global_configs_pointer)[i].value("running", false))
+				{
+					targetIdx = i;
+					break;
+				}
+			}
+		}
+		show_hide_task_log_viewer(targetIdx, (*global_configs_pointer)[targetIdx], true);
+	}
 }
 
 bool build_task_environment_block(const nlohmann::json& jsp, std::vector<wchar_t>& outBlock)

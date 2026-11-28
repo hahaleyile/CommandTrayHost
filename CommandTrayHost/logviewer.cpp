@@ -4,11 +4,26 @@
 #include "utils.hpp"
 
 #include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
 
 namespace
 {
 	const wchar_t* const kLogViewerClassName = L"command-tray-host-logviewer";
 	const int kToolbarHeight = 34;
+	const int kTabBarHeight = 28;
+
+	void EnsureCommonControlsInitialized()
+	{
+		static bool s_inited = false;
+		if (!s_inited)
+		{
+			INITCOMMONCONTROLSEX icc = {};
+			icc.dwSize = sizeof(icc);
+			icc.dwICC = ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
+			InitCommonControlsEx(&icc);
+			s_inited = true;
+		}
+	}
 
 	std::wstring CurrentTimestampPrefix()
 	{
@@ -52,6 +67,10 @@ namespace
 	}
 }
 
+// ============================================================================
+// LogSession (data capture, ANSI stripping, rolling file, ring buffer)
+// ============================================================================
+
 LogSession::LogSession(
 	const std::wstring& taskName,
 	const std::wstring& logFilePath,
@@ -74,7 +93,7 @@ LogSession::LogSession(
 LogSession::~LogSession()
 {
 	StopPipeReader();
-	DestroyViewer();
+	SetAttachedWindow(nullptr);
 }
 
 void LogSession::UpdateConfig(
@@ -84,6 +103,7 @@ void LogSession::UpdateConfig(
 	int maxFiles,
 	bool isZhCn)
 {
+	LogViewerWindow* wnd = nullptr;
 	{
 		std::lock_guard<std::mutex> lk(m_mutex);
 		m_taskName = taskName;
@@ -103,16 +123,62 @@ void LogSession::UpdateConfig(
 		m_maxFileBytes = maxFileBytes > 0 ? maxFileBytes : 5ULL * 1024 * 1024;
 		m_maxFiles = maxFiles > 0 ? maxFiles : 3;
 		m_isZhCn = isZhCn;
+		wnd = m_attachedWindow;
 	}
-	if (m_hWnd && IsWindow(m_hWnd))
+	if (wnd)
 	{
-		std::wstring title = L"CommandTrayHost - " + taskName;
-		SetWindowTextW(m_hWnd, title.c_str());
-		if (m_hBtnOpenDir)
-		{
-			EnableWindow(m_hBtnOpenDir, !logFilePath.empty());
-		}
+		wnd->RefreshTabLabels();
 	}
+}
+
+void LogSession::SetAttachedWindow(LogViewerWindow* wnd)
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	m_attachedWindow = wnd;
+}
+
+LogViewerWindow* LogSession::GetAttachedWindow() const
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	return m_attachedWindow;
+}
+
+std::wstring LogSession::GetTaskName() const
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	return m_taskName;
+}
+
+std::wstring LogSession::GetTabLabel() const
+{
+	std::wstring name = GetTaskName();
+	if (m_isRunning.load())
+	{
+		return L"\u25CF " + name;
+	}
+	return name;
+}
+
+void LogSession::SetRunning(bool running)
+{
+	m_isRunning.store(running);
+}
+
+bool LogSession::IsRunning() const
+{
+	return m_isRunning.load();
+}
+
+std::wstring LogSession::GetLogFilePath() const
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	return m_logFilePath;
+}
+
+bool LogSession::IsZhCn() const
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	return m_isZhCn;
 }
 
 void LogSession::AttachPipe(HANDLE hReadPipe)
@@ -383,7 +449,7 @@ void LogSession::AppendDecodedText(const std::wstring& text)
 {
 	if (text.empty()) return;
 
-	HWND targetWnd = NULL;
+	LogViewerWindow* targetViewer = nullptr;
 	{
 		std::lock_guard<std::mutex> lk(m_mutex);
 
@@ -413,20 +479,20 @@ void LogSession::AppendDecodedText(const std::wstring& text)
 			}
 		}
 
-		if (m_hWnd && IsWindow(m_hWnd))
+		if (m_attachedWindow != nullptr)
 		{
 			m_pendingAppend.append(text);
 			if (m_pendingAppend.size() > kMaxRingChars)
 			{
 				m_pendingAppend.erase(0, m_pendingAppend.size() - kMaxRingChars);
 			}
-			targetWnd = m_hWnd;
+			targetViewer = m_attachedWindow;
 		}
 	}
 
-	if (targetWnd != NULL && !m_flushPosted.exchange(true))
+	if (targetViewer != nullptr)
 	{
-		PostMessageW(targetWnd, WM_LOGVIEWER_FLUSH, 0, 0);
+		targetViewer->NotifySessionUpdated(this);
 	}
 }
 
@@ -442,7 +508,146 @@ std::wstring LogSession::GetSnapshotText() const
 	return m_ringBuffer;
 }
 
-ATOM LogSession::RegisterViewerClass(HINSTANCE hInst)
+bool LogSession::ConsumePendingAppend(std::wstring& outChunk, bool& outNeedFullReset, std::wstring& outFullSnapshot, size_t curEditLen)
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	if (m_pendingAppend.empty()) return false;
+	outChunk.swap(m_pendingAppend);
+	if (curEditLen + outChunk.size() > kMaxRingChars)
+	{
+		outNeedFullReset = true;
+		outFullSnapshot = m_ringBuffer;
+	}
+	else
+	{
+		outNeedFullReset = false;
+	}
+	return true;
+}
+
+void LogSession::ResetPendingAppend()
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	m_pendingAppend.clear();
+}
+
+void LogSession::ClearBuffer()
+{
+	std::lock_guard<std::mutex> lk(m_mutex);
+	m_ringBuffer.clear();
+	m_pendingAppend.clear();
+}
+
+void LogSession::OpenLogFolder() const
+{
+	std::wstring path = GetLogFilePath();
+	if (path.empty()) return;
+
+	if (PathFileExistsW(path.c_str()))
+	{
+		std::wstring param = L"/select,\"" + path + L"\"";
+		ShellExecuteW(NULL, L"open", L"explorer.exe", param.c_str(), NULL, SW_SHOWNORMAL);
+	}
+	else
+	{
+		size_t pos = path.find_last_of(L"\\/");
+		std::wstring dir = (pos != std::wstring::npos) ? path.substr(0, pos) : path;
+		ShellExecuteW(NULL, L"open", dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
+	}
+}
+
+// ============================================================================
+// LogViewerWindow (standalone or tabbed grouped lightweight viewer)
+// ============================================================================
+
+LogViewerWindow::LogViewerWindow(const std::wstring& groupName, bool isZhCn)
+	: m_groupName(groupName)
+	, m_isZhCn(isZhCn)
+{
+}
+
+LogViewerWindow::~LogViewerWindow()
+{
+	for (LogSession* s : m_sessions)
+	{
+		if (s && s->GetAttachedWindow() == this)
+		{
+			s->SetAttachedWindow(nullptr);
+		}
+	}
+	m_sessions.clear();
+	Destroy();
+}
+
+void LogViewerWindow::SetLanguage(bool isZhCn)
+{
+	m_isZhCn = isZhCn;
+}
+
+void LogViewerWindow::SetSessions(const std::vector<LogSession*>& sessions)
+{
+	LogSession* prevActive = GetActiveSession();
+	for (LogSession* s : m_sessions)
+	{
+		if (s && s->GetAttachedWindow() == this)
+		{
+			s->SetAttachedWindow(nullptr);
+		}
+	}
+
+	m_sessions = sessions;
+	size_t newActive = 0;
+	for (size_t i = 0; i < m_sessions.size(); ++i)
+	{
+		if (m_sessions[i])
+		{
+			m_sessions[i]->SetAttachedWindow(this);
+			if (m_sessions[i] == prevActive)
+			{
+				newActive = i;
+			}
+		}
+	}
+	m_activeIndex = newActive;
+
+	if (m_hWnd && IsWindow(m_hWnd))
+	{
+		RebuildTabs();
+		SwitchToTab(m_activeIndex, true);
+	}
+}
+
+bool LogViewerWindow::IsVisible() const
+{
+	return m_hWnd != NULL && IsWindow(m_hWnd) && (IsWindowVisible(m_hWnd) != FALSE);
+}
+
+LogSession* LogViewerWindow::GetActiveSession() const
+{
+	if (m_sessions.empty() || m_activeIndex >= m_sessions.size()) return nullptr;
+	return m_sessions[m_activeIndex];
+}
+
+bool LogViewerWindow::IsSessionActiveAndVisible(const LogSession* session) const
+{
+	if (!IsVisible() || session == nullptr) return false;
+	return GetActiveSession() == session;
+}
+
+void LogViewerWindow::ActivateSession(LogSession* session)
+{
+	if (!session) return;
+	for (size_t i = 0; i < m_sessions.size(); ++i)
+	{
+		if (m_sessions[i] == session)
+		{
+			SwitchToTab(i, true);
+			return;
+		}
+	}
+}
+
+ATOM LogViewerWindow::RegisterViewerClass(HINSTANCE hInst)
 {
 	static ATOM s_atom = 0;
 	if (s_atom != 0) return s_atom;
@@ -450,7 +655,7 @@ ATOM LogSession::RegisterViewerClass(HINSTANCE hInst)
 	WNDCLASSEXW wcex = {};
 	wcex.cbSize = sizeof(wcex);
 	wcex.style = CS_HREDRAW | CS_VREDRAW;
-	wcex.lpfnWndProc = LogSession::ViewerWndProc;
+	wcex.lpfnWndProc = LogViewerWindow::ViewerWndProc;
 	wcex.hInstance = hInst;
 	wcex.hIcon = LoadIcon(hInst, MAKEINTRESOURCE(IDI_TASKBAR));
 	wcex.hIconSm = LoadIcon(hInst, MAKEINTRESOURCE(IDI_SMALL));
@@ -461,36 +666,28 @@ ATOM LogSession::RegisterViewerClass(HINSTANCE hInst)
 	return s_atom;
 }
 
-HWND LogSession::EnsureViewerWindow(HINSTANCE hInst, HWND hOwner)
+int LogViewerWindow::GetContentTopOffset() const
+{
+	return (IsGrouped() && m_hTab != NULL) ? (kToolbarHeight + kTabBarHeight) : kToolbarHeight;
+}
+
+HWND LogViewerWindow::EnsureWindow(HINSTANCE hInst, HWND /*hOwner*/)
 {
 	if (m_hWnd && IsWindow(m_hWnd))
 	{
 		return m_hWnd;
 	}
 
+	EnsureCommonControlsInitialized();
 	RegisterViewerClass(hInst);
-
-	std::wstring title;
-	bool zh = false;
-	bool hasLogFile = false;
-	std::wstring initialText;
-	{
-		std::lock_guard<std::mutex> lk(m_mutex);
-		title = L"CommandTrayHost - " + m_taskName;
-		zh = m_isZhCn;
-		hasLogFile = !m_logFilePath.empty();
-		initialText = m_ringBuffer;
-		m_pendingAppend.clear();
-		m_flushPosted.store(false);
-	}
 
 	m_hWnd = CreateWindowExW(
 		0,
 		kLogViewerClassName,
-		title.c_str(),
+		L"CommandTrayHost",
 		WS_OVERLAPPEDWINDOW,
 		CW_USEDEFAULT, CW_USEDEFAULT,
-		820, 520,
+		860, 540,
 		NULL,
 		NULL,
 		hInst,
@@ -506,33 +703,47 @@ HWND LogSession::EnsureViewerWindow(HINSTANCE hInst, HWND hOwner)
 		FIXED_PITCH | FF_MODERN, L"Consolas");
 
 	m_hChkAutoScroll = CreateWindowExW(
-		0, L"BUTTON", zh ? L"自动滚动" : L"Auto-scroll",
+		0, L"BUTTON", m_isZhCn ? L"自动滚动" : L"Auto-scroll",
 		WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
 		8, 6, 100, 22, m_hWnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_CHK_AUTOSCROLL)), hInst, NULL);
 	SendMessageW(m_hChkAutoScroll, BM_SETCHECK, m_autoScroll ? BST_CHECKED : BST_UNCHECKED, 0);
 
 	m_hBtnClear = CreateWindowExW(
-		0, L"BUTTON", zh ? L"清空" : L"Clear",
+		0, L"BUTTON", m_isZhCn ? L"清空" : L"Clear",
 		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 		116, 4, 72, 26, m_hWnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_CLEAR)), hInst, NULL);
 
 	m_hBtnCopy = CreateWindowExW(
-		0, L"BUTTON", zh ? L"复制全部" : L"Copy All",
+		0, L"BUTTON", m_isZhCn ? L"复制全部" : L"Copy All",
 		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 		196, 4, 88, 26, m_hWnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_COPY)), hInst, NULL);
 
 	m_hBtnOpenDir = CreateWindowExW(
-		0, L"BUTTON", zh ? L"打开日志目录" : L"Open Log Folder",
+		0, L"BUTTON", m_isZhCn ? L"打开日志目录" : L"Open Log Folder",
 		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 		292, 4, 124, 26, m_hWnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_OPEN_DIR)), hInst, NULL);
-	EnableWindow(m_hBtnOpenDir, hasLogFile);
+
+	if (IsGrouped())
+	{
+		m_hTab = CreateWindowExW(
+			0,
+			WC_TABCONTROLW,
+			L"",
+			WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TABS,
+			0, kToolbarHeight, 840, kTabBarHeight,
+			m_hWnd,
+			reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_TAB_BAR)),
+			hInst,
+			NULL
+		);
+	}
 
 	m_hEdit = CreateWindowExW(
 		WS_EX_CLIENTEDGE,
 		L"EDIT",
 		L"",
 		WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
-		0, kToolbarHeight, 800, 460,
+		0, GetContentTopOffset(), 840, 460,
 		m_hWnd,
 		reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_LOG)),
 		hInst,
@@ -545,6 +756,10 @@ HWND LogSession::EnsureViewerWindow(HINSTANCE hInst, HWND hOwner)
 		SendMessageW(m_hBtnClear, WM_SETFONT, reinterpret_cast<WPARAM>(m_hUiFont), TRUE);
 		SendMessageW(m_hBtnCopy, WM_SETFONT, reinterpret_cast<WPARAM>(m_hUiFont), TRUE);
 		SendMessageW(m_hBtnOpenDir, WM_SETFONT, reinterpret_cast<WPARAM>(m_hUiFont), TRUE);
+		if (m_hTab)
+		{
+			SendMessageW(m_hTab, WM_SETFONT, reinterpret_cast<WPARAM>(m_hUiFont), TRUE);
+		}
 	}
 	if (m_hMonoFont)
 	{
@@ -552,62 +767,231 @@ HWND LogSession::EnsureViewerWindow(HINSTANCE hInst, HWND hOwner)
 	}
 	SendMessageW(m_hEdit, EM_SETLIMITTEXT, 0, 0);
 
+	RebuildTabs();
+
 	RECT rc = {};
 	GetClientRect(m_hWnd, &rc);
-	OnViewerResized(rc.right - rc.left, rc.bottom - rc.top);
+	OnResized(rc.right - rc.left, rc.bottom - rc.top);
 
-	if (!initialText.empty())
-	{
-		SetWindowTextW(m_hEdit, initialText.c_str());
-		if (m_autoScroll)
-		{
-			int textLen = GetWindowTextLengthW(m_hEdit);
-			SendMessageW(m_hEdit, EM_SETSEL, textLen, textLen);
-			SendMessageW(m_hEdit, EM_SCROLLCARET, 0, 0);
-		}
-	}
-
+	SwitchToTab(m_activeIndex, true);
 	return m_hWnd;
 }
 
-void LogSession::ShowViewer(
-	HINSTANCE hInst, HWND hOwner, bool show,
-	bool topmost, bool usePos, int x, int y,
-	bool useSize, int cx, int cy, int alpha)
+void LogViewerWindow::RebuildTabs()
 {
-	HWND wnd = EnsureViewerWindow(hInst, hOwner);
-	if (!wnd) return;
-
-	if (!m_viewerPositioned)
+	if (!m_hTab || !IsWindow(m_hTab)) return;
+	TabCtrl_DeleteAllItems(m_hTab);
+	for (size_t i = 0; i < m_sessions.size(); ++i)
 	{
-		if (usePos || useSize || topmost)
-		{
-			set_wnd_pos(wnd, x, y, cx, cy, topmost, usePos, useSize);
-		}
-		if (alpha >= 0 && alpha <= 255)
-		{
-			set_wnd_alpha(wnd, static_cast<BYTE>(alpha));
-		}
-		m_viewerPositioned = true;
+		std::wstring label = m_sessions[i] ? m_sessions[i]->GetTabLabel() : L"";
+		TCITEMW tie = {};
+		tie.mask = TCIF_TEXT;
+		tie.pszText = const_cast<LPWSTR>(label.c_str());
+		TabCtrl_InsertItem(m_hTab, static_cast<int>(i), &tie);
 	}
-
-	if (show)
+	if (!m_sessions.empty())
 	{
-		ShowWindow(wnd, SW_SHOW);
-		SetForegroundWindow(wnd);
-		if (topmost)
-		{
-			set_wnd_pos(wnd, 0, 0, 0, 0, true, false, false);
-		}
-		OnFlushPending();
-	}
-	else
-	{
-		ShowWindow(wnd, SW_HIDE);
+		if (m_activeIndex >= m_sessions.size()) m_activeIndex = 0;
+		TabCtrl_SetCurSel(m_hTab, static_cast<int>(m_activeIndex));
 	}
 }
 
-void LogSession::DestroyViewer()
+void LogViewerWindow::RefreshTabLabels()
+{
+	if (!m_hWnd || !IsWindow(m_hWnd)) return;
+	if (m_hTab && IsWindow(m_hTab))
+	{
+		int count = TabCtrl_GetItemCount(m_hTab);
+		if (static_cast<size_t>(count) != m_sessions.size())
+		{
+			RebuildTabs();
+		}
+		else
+		{
+			for (size_t i = 0; i < m_sessions.size(); ++i)
+			{
+				std::wstring label = m_sessions[i] ? m_sessions[i]->GetTabLabel() : L"";
+				TCITEMW tie = {};
+				tie.mask = TCIF_TEXT;
+				tie.pszText = const_cast<LPWSTR>(label.c_str());
+				TabCtrl_SetItem(m_hTab, static_cast<int>(i), &tie);
+			}
+			InvalidateRect(m_hTab, NULL, TRUE);
+		}
+	}
+	UpdateTitleAndToolbar();
+}
+
+void LogViewerWindow::UpdateTitleAndToolbar()
+{
+	if (!m_hWnd || !IsWindow(m_hWnd)) return;
+	LogSession* active = GetActiveSession();
+	std::wstring title;
+	if (IsGrouped())
+	{
+		title = L"CommandTrayHost - " + m_groupName;
+		if (active)
+		{
+			title += L" [" + active->GetTaskName() + L"]";
+		}
+	}
+	else
+	{
+		title = active ? (L"CommandTrayHost - " + active->GetTaskName()) : L"CommandTrayHost";
+	}
+	SetWindowTextW(m_hWnd, title.c_str());
+
+	if (m_hBtnOpenDir)
+	{
+		bool hasFile = active && !active->GetLogFilePath().empty();
+		EnableWindow(m_hBtnOpenDir, hasFile);
+	}
+}
+
+void LogViewerWindow::SwitchToTab(size_t index, bool syncTabControl)
+{
+	if (m_sessions.empty())
+	{
+		m_activeIndex = 0;
+		if (m_hEdit && IsWindow(m_hEdit)) SetWindowTextW(m_hEdit, L"");
+		UpdateTitleAndToolbar();
+		return;
+	}
+	if (index >= m_sessions.size()) index = 0;
+	m_activeIndex = index;
+
+	if (syncTabControl && m_hTab && IsWindow(m_hTab))
+	{
+		if (TabCtrl_GetCurSel(m_hTab) != static_cast<int>(m_activeIndex))
+		{
+			TabCtrl_SetCurSel(m_hTab, static_cast<int>(m_activeIndex));
+		}
+	}
+
+	UpdateTitleAndToolbar();
+
+	LogSession* active = GetActiveSession();
+	if (active && m_hEdit && IsWindow(m_hEdit))
+	{
+		active->ResetPendingAppend();
+		std::wstring snapshot = active->GetSnapshotText();
+		SetWindowTextW(m_hEdit, snapshot.c_str());
+		if (m_autoScroll)
+		{
+			int len = GetWindowTextLengthW(m_hEdit);
+			SendMessageW(m_hEdit, EM_SETSEL, len, len);
+			SendMessageW(m_hEdit, EM_SCROLLCARET, 0, 0);
+		}
+	}
+}
+
+void LogViewerWindow::ApplyPlacement(const LogViewerPlacement& placement, bool forceAll)
+{
+	if (!m_hWnd || !IsWindow(m_hWnd)) return;
+
+	const bool applyPos = placement.usePos && (
+		forceAll ||
+		!m_hasAppliedPlacement ||
+		!m_lastAppliedPlacement.usePos ||
+		placement.x != m_lastAppliedPlacement.x ||
+		placement.y != m_lastAppliedPlacement.y
+	);
+	const bool applySize = placement.useSize && (
+		forceAll ||
+		!m_hasAppliedPlacement ||
+		!m_lastAppliedPlacement.useSize ||
+		placement.cx != m_lastAppliedPlacement.cx ||
+		placement.cy != m_lastAppliedPlacement.cy
+	);
+	const bool applyTopmost = forceAll
+		? placement.topmost
+		: (!m_hasAppliedPlacement ? placement.topmost : (placement.topmost != m_lastAppliedPlacement.topmost));
+
+	if (applyPos || applySize || applyTopmost)
+	{
+		UINT uFlags = SWP_NOACTIVATE;
+		if (!applyPos) uFlags |= SWP_NOMOVE;
+		if (!applySize) uFlags |= SWP_NOSIZE;
+		if (!applyTopmost) uFlags |= SWP_NOZORDER;
+		SetWindowPos(
+			m_hWnd,
+			placement.topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+			placement.x,
+			placement.y,
+			placement.cx,
+			placement.cy,
+			uFlags
+		);
+	}
+
+	const bool alphaChanged = forceAll || !m_hasAppliedPlacement || (placement.alpha != m_lastAppliedPlacement.alpha);
+	if (alphaChanged)
+	{
+		if (placement.alpha >= 0 && placement.alpha <= 255)
+		{
+			set_wnd_alpha(m_hWnd, static_cast<BYTE>(placement.alpha));
+		}
+		else if (m_hasAppliedPlacement && m_lastAppliedPlacement.alpha >= 0)
+		{
+			LONG_PTR exStyle = GetWindowLongPtrW(m_hWnd, GWL_EXSTYLE);
+			if (exStyle & WS_EX_LAYERED)
+			{
+				SetWindowLongPtrW(m_hWnd, GWL_EXSTYLE, exStyle & ~WS_EX_LAYERED);
+				SetWindowPos(m_hWnd, NULL, 0, 0, 0, 0,
+					SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+			}
+		}
+	}
+
+	m_lastAppliedPlacement = placement;
+	m_hasAppliedPlacement = true;
+}
+
+void LogViewerWindow::UpdatePlacementIfChanged(const LogViewerPlacement& placement)
+{
+	if (!m_hWnd || !IsWindow(m_hWnd)) return;
+	if (IsVisible() && (!m_hasAppliedPlacement || placement != m_lastAppliedPlacement))
+	{
+		ApplyPlacement(placement, false);
+	}
+}
+
+void LogViewerWindow::ShowForSession(
+	HINSTANCE hInst, HWND hOwner, LogSession* targetSession, bool show,
+	const LogViewerPlacement& placement)
+{
+	if (!show)
+	{
+		if (m_hWnd && IsWindow(m_hWnd))
+		{
+			ShowWindow(m_hWnd, SW_HIDE);
+		}
+		return;
+	}
+
+	HWND wnd = EnsureWindow(hInst, hOwner);
+	if (!wnd) return;
+
+	if (targetSession != nullptr)
+	{
+		ActivateSession(targetSession);
+	}
+
+	if (!m_hasAppliedPlacement)
+	{
+		ApplyPlacement(placement, true);
+	}
+	else if (placement != m_lastAppliedPlacement)
+	{
+		ApplyPlacement(placement, false);
+	}
+
+	ShowWindow(wnd, SW_SHOW);
+	SetForegroundWindow(wnd);
+	OnFlushPending();
+}
+
+void LogViewerWindow::Destroy()
 {
 	if (m_hWnd && IsWindow(m_hWnd))
 	{
@@ -619,6 +1003,7 @@ void LogSession::DestroyViewer()
 	m_hBtnClear = NULL;
 	m_hBtnCopy = NULL;
 	m_hBtnOpenDir = NULL;
+	m_hTab = NULL;
 	m_hEdit = NULL;
 	if (m_hUiFont)
 	{
@@ -630,27 +1015,35 @@ void LogSession::DestroyViewer()
 		DeleteObject(m_hMonoFont);
 		m_hMonoFont = NULL;
 	}
-	m_viewerPositioned = false;
+	m_hasAppliedPlacement = false;
+	m_lastAppliedPlacement = LogViewerPlacement{};
+	m_flushPosted.store(false);
 }
 
-void LogSession::OnFlushPending()
+void LogViewerWindow::NotifySessionUpdated(LogSession* /*session*/)
+{
+	HWND targetWnd = m_hWnd;
+	if (targetWnd != NULL && IsWindow(targetWnd) && !m_flushPosted.exchange(true))
+	{
+		PostMessageW(targetWnd, WM_LOGVIEWER_FLUSH, 0, 0);
+	}
+}
+
+void LogViewerWindow::OnFlushPending()
 {
 	m_flushPosted.store(false);
 	if (!m_hEdit || !IsWindow(m_hEdit)) return;
 
+	LogSession* active = GetActiveSession();
+	if (!active) return;
+
 	std::wstring chunk;
 	std::wstring fullSnapshot;
 	bool needFullReset = false;
+	int curEditLen = GetWindowTextLengthW(m_hEdit);
+	if (!active->ConsumePendingAppend(chunk, needFullReset, fullSnapshot, static_cast<size_t>(curEditLen > 0 ? curEditLen : 0)))
 	{
-		std::lock_guard<std::mutex> lk(m_mutex);
-		if (m_pendingAppend.empty()) return;
-		chunk.swap(m_pendingAppend);
-		int curEditLen = GetWindowTextLengthW(m_hEdit);
-		if (static_cast<size_t>(curEditLen) + chunk.size() > kMaxRingChars)
-		{
-			needFullReset = true;
-			fullSnapshot = m_ringBuffer;
-		}
+		return;
 	}
 
 	if (needFullReset)
@@ -681,13 +1074,12 @@ void LogSession::OnFlushPending()
 	}
 }
 
-void LogSession::OnClearClicked()
+void LogViewerWindow::OnClearClicked()
 {
+	LogSession* active = GetActiveSession();
+	if (active)
 	{
-		std::lock_guard<std::mutex> lk(m_mutex);
-		m_ringBuffer.clear();
-		m_pendingAppend.clear();
-		m_flushPosted.store(false);
+		active->ClearBuffer();
 	}
 	if (m_hEdit && IsWindow(m_hEdit))
 	{
@@ -695,9 +1087,12 @@ void LogSession::OnClearClicked()
 	}
 }
 
-void LogSession::OnCopyAllClicked()
+void LogViewerWindow::OnCopyAllClicked()
 {
-	std::wstring text = GetSnapshotText();
+	LogSession* active = GetActiveSession();
+	if (!active) return;
+
+	std::wstring text = active->GetSnapshotText();
 	if (text.empty()) return;
 
 	if (OpenClipboard(m_hWnd))
@@ -726,29 +1121,16 @@ void LogSession::OnCopyAllClicked()
 	}
 }
 
-void LogSession::OnOpenLogFolderClicked()
+void LogViewerWindow::OnOpenLogFolderClicked()
 {
-	std::wstring path;
+	LogSession* active = GetActiveSession();
+	if (active)
 	{
-		std::lock_guard<std::mutex> lk(m_mutex);
-		path = m_logFilePath;
-	}
-	if (path.empty()) return;
-
-	if (PathFileExistsW(path.c_str()))
-	{
-		std::wstring param = L"/select,\"" + path + L"\"";
-		ShellExecuteW(NULL, L"open", L"explorer.exe", param.c_str(), NULL, SW_SHOWNORMAL);
-	}
-	else
-	{
-		size_t pos = path.find_last_of(L"\\/");
-		std::wstring dir = (pos != std::wstring::npos) ? path.substr(0, pos) : path;
-		ShellExecuteW(NULL, L"open", dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
+		active->OpenLogFolder();
 	}
 }
 
-void LogSession::OnAutoScrollToggled()
+void LogViewerWindow::OnAutoScrollToggled()
 {
 	if (m_hChkAutoScroll)
 	{
@@ -762,16 +1144,31 @@ void LogSession::OnAutoScrollToggled()
 	}
 }
 
-void LogSession::OnViewerResized(int width, int height)
+void LogViewerWindow::OnTabSelectionChanged()
 {
-	if (m_hEdit && IsWindow(m_hEdit))
+	if (!m_hTab || !IsWindow(m_hTab)) return;
+	int sel = TabCtrl_GetCurSel(m_hTab);
+	if (sel >= 0 && static_cast<size_t>(sel) < m_sessions.size())
 	{
-		int editHeight = height > kToolbarHeight ? (height - kToolbarHeight) : 0;
-		MoveWindow(m_hEdit, 0, kToolbarHeight, width, editHeight, TRUE);
+		SwitchToTab(static_cast<size_t>(sel), false);
 	}
 }
 
-void LogSession::OnViewerClosed()
+void LogViewerWindow::OnResized(int width, int height)
+{
+	if (m_hTab && IsWindow(m_hTab))
+	{
+		MoveWindow(m_hTab, 0, kToolbarHeight, width, kTabBarHeight, TRUE);
+	}
+	if (m_hEdit && IsWindow(m_hEdit))
+	{
+		int top = GetContentTopOffset();
+		int editHeight = height > top ? (height - top) : 0;
+		MoveWindow(m_hEdit, 0, top, width, editHeight, TRUE);
+	}
+}
+
+void LogViewerWindow::OnClosed()
 {
 	if (m_hWnd && IsWindow(m_hWnd))
 	{
@@ -779,7 +1176,7 @@ void LogSession::OnViewerClosed()
 	}
 }
 
-LRESULT CALLBACK LogSession::ViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK LogViewerWindow::ViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	if (msg == WM_NCCREATE)
 	{
@@ -788,7 +1185,7 @@ LRESULT CALLBACK LogSession::ViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam, L
 		return DefWindowProcW(hWnd, msg, wParam, lParam);
 	}
 
-	LogSession* self = reinterpret_cast<LogSession*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+	LogViewerWindow* self = reinterpret_cast<LogViewerWindow*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
 	if (!self)
 	{
 		return DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -797,8 +1194,18 @@ LRESULT CALLBACK LogSession::ViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam, L
 	switch (msg)
 	{
 	case WM_SIZE:
-		self->OnViewerResized(LOWORD(lParam), HIWORD(lParam));
+		self->OnResized(LOWORD(lParam), HIWORD(lParam));
 		return 0;
+	case WM_NOTIFY:
+	{
+		LPNMHDR pnm = reinterpret_cast<LPNMHDR>(lParam);
+		if (pnm && pnm->idFrom == IDC_TAB_BAR && pnm->code == TCN_SELCHANGE)
+		{
+			self->OnTabSelectionChanged();
+			return 0;
+		}
+		break;
+	}
 	case WM_COMMAND:
 		switch (LOWORD(wParam))
 		{
@@ -820,7 +1227,7 @@ LRESULT CALLBACK LogSession::ViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam, L
 		self->OnFlushPending();
 		return 0;
 	case WM_CLOSE:
-		self->OnViewerClosed();
+		self->OnClosed();
 		return 0;
 	}
 	return DefWindowProcW(hWnd, msg, wParam, lParam);

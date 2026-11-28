@@ -1025,6 +1025,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			int menu_idx = (nID - WM_TASKBARNOTIFY_MENUITEM_COMMAND_BASE) / 0x10;
 			int submenu_idx = (nID - WM_TASKBARNOTIFY_MENUITEM_COMMAND_BASE) % 0x10;
 			LOGMESSAGE(L"%x Clicked. %d %d\n", nID, menu_idx, submenu_idx);
+			if (!global_configs_pointer || menu_idx < 0 || static_cast<size_t>(menu_idx) >= global_configs_pointer->size())
+			{
+				break;
+			}
 			nlohmann::json& js = (*global_configs_pointer)[menu_idx];
 			cache_config_cursor = menu_idx;
 			if (submenu_idx == 0)

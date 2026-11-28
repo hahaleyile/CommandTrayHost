@@ -22,6 +22,7 @@ Windows命令行程序运行监控系统托盘管理工具
 - Crontab计划任务
 - 每任务独立嵌套 Job Object，停用/重启时静默彻底清理整棵子进程树
 - 内置轻量日志查看器与滚动日志文件（`use_builtin_console: true`，自动剥离 ANSI 颜色码、识别 UTF-8/GBK，重启保留历史日志）
+- 分组堆叠标签页日志查看（`log_group` 与顶层 `log_groups`），支持与独立并列窗口共存；标签页实时显示 `●` 运行状态标识，支持按组统一配置 `position`/`size`/`topmost`/`alpha`（支持热重载实时刷新），并自动对 `left_click` 与「全部显示/隐藏」去重
 - 后台零轮询监听子进程意外退出并弹出托盘通知
 - 支持每个任务单独配置环境变量（`env` 与 `addition_env_path`）
 - 托盘右键新增「启动默认项 / 重启默认项」及「编辑配置 / 重载配置 / 打开目录」快捷入口
@@ -50,6 +51,7 @@ Windows命令行程序运行监控系统托盘管理工具
             "is_gui": false, // 是否是 GUI图形界面程序，暂时没用到
             "enabled": true, // 是否当CommandTrayHost启动时，自动开始运行
             // 下面的是可选参数
+            "log_group": "kcptun", // 堆叠日志分组名：相同 log_group 的任务共享同一个标签页日志窗口（留空或不写则为独立并列窗口）
             "log_file": "logs\\kcptun.log", // 滚动日志文件路径（相对 CommandTrayHost.exe 所在目录）
             "log_max_size_mb": 5, // 单个日志文件最大体积（MB，默认 5）
             "log_max_files": 3, // 最多保留的滚动归档份数（默认 3）
@@ -191,6 +193,14 @@ Windows命令行程序运行监控系统托盘管理工具
     ],
     "enable_groups": true, // 启用分组菜单
     "groups_menu_symbol": "+", // 分组菜单标志
+    "log_groups": { // 可选：按分组名统一配置共享标签页日志窗口属性（优先级高于组内单任务，未配置时按 configs 顺序确定性回退到首项；支持热重载实时更新）
+        "kcptun": {
+            "position": [0, 0], // 0-1 为屏幕比例，大于 1 为像素坐标
+            "size": [0.5, 0.5], // 0-1 为屏幕比例，大于 1 为像素尺寸
+            "topmost": false,
+            "alpha": 255
+        }
+    },
     "left_click": [
         0,
         1

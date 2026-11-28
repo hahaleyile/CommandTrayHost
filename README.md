@@ -21,6 +21,7 @@ A command line program monitor systray for Windows
 - Crontab
 - Per-task nested Job Object for silent and complete process-tree cleanup
 - Built-in lightweight log viewer and rolling log files (`use_builtin_console`, preserves history across restarts, strips ANSI codes, auto-detects UTF-8/ACP)
+- Stacked tabbed log viewer groups (`log_group` & top-level `log_groups`) alongside standalone side-by-side windows, with live running indicator (`●`) on tabs, group-level `position`/`size`/`topmost`/`alpha` (with live hot-reload updates), and deduplicated `left_click` / `Show All` / `Hide All`
 - Background exit monitor with tray notifications when a child exits unexpectedly
 - Per-task custom environment variables (`env` and `addition_env_path`)
 - Tray menu shortcuts for Enable/Restart Default items, Edit Config, Reload Config, and Open Directory
@@ -46,6 +47,7 @@ example configure
             "is_gui": false,
             "enabled": true, // run when CommandTrayHost starts
             // Optional
+            "log_group": "kcptun", // stack tasks sharing the same log_group into one tabbed log viewer window (omit for standalone side-by-side window)
             "log_file": "logs\\kcptun.log", // rolling log file path (relative to CommandTrayHost.exe)
             "log_max_size_mb": 5, // max size per log file in MB (default 5)
             "log_max_files": 3, // max rotated log archives to keep (default 3)
@@ -187,6 +189,14 @@ example configure
     ],
     "enable_groups": true,
     "groups_menu_symbol": "+",
+    "log_groups": { // optional shared window placement for tabbed log_group windows (overrides member tasks; falls back to first member in configs order; updates live on hot-reload)
+        "kcptun": {
+            "position": [0, 0], // 0-1 screen ratio or >1 pixel coordinate
+            "size": [0.5, 0.5], // 0-1 screen ratio or >1 pixel size
+            "topmost": false,
+            "alpha": 255
+        }
+    },
     "left_click": [
         0,
         1
