@@ -18,6 +18,9 @@
 XP-Release/
 x64/
 x86/
+Win32/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
 bld/
 [Bb]in/
 [Oo]bj/
@@ -265,4 +268,28 @@ __pycache__/
 .vscode/
 
 enc_temp_folder/
+
+# vcpkg manifest mode
+vcpkg_installed/
+
+# Modern Visual Studio / MSVC build artifacts
+*.iobj
+*.ipdb
+*.idb
+*.res
+*.recipe
+*.tlog
+*.tlog/
+*.lastbuildstate
+*.unsuccessfulbuild
+*.VC.opendb
+*.VC.db-shm
+*.VC.db-wal
+*.sln.ide
+*.slnx.user
+
+# OS generated files
+.DS_Store
+Thumbs.db
+Desktop.ini
 
