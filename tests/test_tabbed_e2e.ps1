@@ -376,6 +376,18 @@ function Send-MenuCmd {
     [void][Win32TabbedE2E]::SendMsgSafe($Hwnd, $WM_COMMAND, [IntPtr]$CmdId, [IntPtr]::Zero, 5000)
 }
 
+function Read-Utf8Shared {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return "" }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+        try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 function Get-VisibleViewerWindows {
     param([uint32]$TargetPid)
     $all = [Win32TabbedE2E]::FindAllWindowsByPidAndClass($TargetPid, "command-tray-host-logviewer")
@@ -396,7 +408,8 @@ try {
     $emitScript = Join-Path $testDir "emit_tag.ps1"
     @'
 param([string]$Tag)
-Write-Output ("START_" + $Tag + " 中文日志内容")
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::WriteLine("START_" + $Tag + " 中文日志内容")
 [Console]::Out.Flush()
 Start-Sleep -Seconds 90
 '@ | Set-Content -Path $emitScript -Encoding UTF8
@@ -470,8 +483,8 @@ Start-Sleep -Seconds 90
     $standaloneLog = Join-Path $testDir "logs\standalone.log"
     $okStartupLogs = Wait-Until {
         (Test-Path $globalLog) -and (Test-Path $standaloneLog) -and
-        ([System.IO.File]::ReadAllText($globalLog, [System.Text.Encoding]::UTF8).Contains("START_GLOBAL_TAG_ALPHA")) -and
-        ([System.IO.File]::ReadAllText($standaloneLog, [System.Text.Encoding]::UTF8).Contains("START_STANDALONE_TAG_GAMMA"))
+        ((Read-Utf8Shared $globalLog).Contains("START_GLOBAL_TAG_ALPHA")) -and
+        ((Read-Utf8Shared $standaloneLog).Contains("START_STANDALONE_TAG_GAMMA"))
     } 10000
 
     Send-MenuCmd $hwnd ($WM_TASKBARNOTIFY_MENUITEM_COMMAND_BASE + 1 * 0x10 + 2)

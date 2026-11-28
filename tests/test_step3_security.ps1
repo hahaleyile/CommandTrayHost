@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$ExePath = "",
     [string]$ExpectedUpdateUrl = "https://api.github.com/repos/rexdf/CommandTrayHost/releases"
 )

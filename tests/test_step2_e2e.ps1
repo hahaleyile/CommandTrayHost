@@ -225,6 +225,18 @@ function Send-MenuCmd {
     [void][Win32Step2E2E]::SendCommandSafe($Hwnd, $WM_COMMAND, [IntPtr]$CmdId, [IntPtr]::Zero, 5000)
 }
 
+function Read-Utf8Shared {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return "" }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+        try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 $proc = $null
 $hwnd = [IntPtr]::Zero
 
@@ -234,9 +246,14 @@ try {
 
     $viewerScript = Join-Path $testDir "emit_logs.ps1"
     @'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $esc = [char]27
-for ($i = 1; $i -le 30; $i++) {
-    Write-Output ("$esc[32mLINE_$i 中文测试输出_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_PAD_0123456789$esc[0m")
+for ($i = 1; $i -le 40; $i++) {
+    [Console]::WriteLine("$esc[32mLINE_$i 中文测试输出_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_PAD_0123456789$esc[0m")
+    if ($i % 10 -eq 0) {
+        [Console]::Out.Flush()
+        Start-Sleep -Milliseconds 50
+    }
 }
 [Console]::Out.Flush()
 Start-Sleep -Seconds 60
@@ -343,9 +360,9 @@ exit 42
     $okRoll = Wait-Until { (Test-Path $log0) -and (Test-Path $log1) -and (Test-Path $log2) } 8000
     $allRollText = ""
     foreach ($lf in @($log2, $log1, $log0)) {
-        if (Test-Path $lf) { $allRollText += [System.IO.File]::ReadAllText($lf, [System.Text.Encoding]::UTF8) }
+        if (Test-Path $lf) { $allRollText += (Read-Utf8Shared $lf) }
     }
-    $hasChinese = $allRollText.Contains("中文测试输出") -and $allRollText.Contains("LINE_30")
+    $hasChinese = $allRollText.Contains("中文测试输出") -and $allRollText.Contains("LINE_40")
     $noAnsi = -not $allRollText.Contains("[32m") -and -not $allRollText.Contains([string][char]27)
     $cappedFiles = -not (Test-Path $log3)
     Assert-Test "T17 Rolling log files created, max_files capped, UTF-8 Chinese intact & ANSI stripped" ($okRoll -and $hasChinese -and $noAnsi -and $cappedFiles) "log0=$(Test-Path $log0) log1=$(Test-Path $log1) log2=$(Test-Path $log2) log3=$(Test-Path $log3)"
@@ -371,7 +388,7 @@ exit 42
     $envLog = Join-Path $testDir "logs\env_test.log"
     $okEnv = Wait-Until {
         if (Test-Path $envLog) {
-            $et = [System.IO.File]::ReadAllText($envLog, [System.Text.Encoding]::UTF8)
+            $et = Read-Utf8Shared $envLog
             return $et.Contains("ENV_CHECK_1=hello_from_cth_env") -and $et.Contains("ENV_CHECK_2=socks5://127.0.0.1:43080")
         }
         return $false
@@ -381,15 +398,15 @@ exit 42
     $crashLog = Join-Path $testDir "logs\crash_test.log"
     $okCrashNotified = Wait-Until {
         if (Test-Path $crashLog) {
-            $ct = [System.IO.File]::ReadAllText($crashLog, [System.Text.Encoding]::UTF8)
+            $ct = Read-Utf8Shared $crashLog
             return $ct.Contains("CRASH_TASK_STARTED_MARKER") -and $ct.Contains("已意外退出 (退出码: 42)")
         }
         return $false
     } 8000
     Start-Sleep -Milliseconds 1000
-    $crashLogFinal = if (Test-Path $crashLog) { [System.IO.File]::ReadAllText($crashLog, [System.Text.Encoding]::UTF8) } else { "" }
+    $crashLogFinal = Read-Utf8Shared $crashLog
     $startCount = ([regex]::Matches($crashLogFinal, "CRASH_TASK_STARTED_MARKER")).Count
-    Assert-Test "T20 Background exit monitor logs unexpected exit (code 42) & does not auto-restart" ($okCrashNotified -and $startCount -eq 1 -and (-not $proc.HasExited)) "startCount=$startCount"
+    Assert-Test "T20 Background exit monitor logs unexpected exit (code 42) & does not auto-restart" ($okCrashNotified -and $startCount -eq 1 -and (-not $proc.HasExited)) "startCount=$startCount logTail=$($crashLogFinal.Replace("`r",'').Replace("`n",' | '))"
 
     $configReloaded = @'
 {
