@@ -28,6 +28,9 @@ enum GloabalMenuNameIndx
 	mHelp,
 	mUpdate,
 	mDocked,
+	mEditConfig,
+	mReloadConfig,
+	mOpenDir,
 };
 
 const int hotkey_ids_global_section[] = {
@@ -80,9 +83,12 @@ void left_click_toggle();
 	ghMutex = NULL; \
 }
 
+void cleanup_all_task_runtimes();
+
 //#define  CLEANUP_BEFORE_QUIT() {delete_lockfile();kill_all();DeleteTrayIcon();}
 #define  CLEANUP_BEFORE_QUIT(where) {\
 	kill_all(); \
+	cleanup_all_task_runtimes(); \
 	unregisterhotkey_killtimer_all(); \
 	undock_window(-1); \
 	CLEAN_MUTEX(); \

@@ -4,7 +4,7 @@
 int is_cache_not_expired2();
 
 bool is_config_changed();
-bool reload_config();
+bool reload_config(bool manual = false);
 bool get_filetime(PCWSTR const filename, FILETIME& file_write_timestamp);
 
 bool flush_cache(/*bool is_exist = false*/);

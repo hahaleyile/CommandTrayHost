@@ -137,9 +137,22 @@ bool is_config_changed()
 	return false;
 }
 
-bool reload_config()
+bool reload_config(bool manual)
 {
 	extern std::atomic<int> atom_variable_for_config;
+	if (manual)
+	{
+		if (atom_variable_for_config.exchange(1) != 0)
+		{
+			return false;
+		}
+		extern FILETIME config_last_timestamp;
+		FILETIME current_config_timestamp;
+		if (get_filetime(CONFIG_FILENAMEW, current_config_timestamp))
+		{
+			config_last_timestamp = current_config_timestamp;
+		}
+	}
 	struct ConfigGuard {
 		std::atomic<int>& flag;
 		~ConfigGuard() { flag.store(0); }
@@ -153,7 +166,10 @@ bool reload_config()
 		LOGMESSAGE(L"global_stat is nullptr\n");
 		return false;
 	}
-	assert(conform_cache_expire);
+	if (!manual)
+	{
+		assert(conform_cache_expire);
+	}
 	{
 		int result;
 		if (!auto_hot_reloading_config)

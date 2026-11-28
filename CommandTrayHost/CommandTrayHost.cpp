@@ -9,6 +9,7 @@
 #include "admin_singleton.h"
 #include "cron.h"
 #include "shutdownblock.h"
+#include "task_runtime.h"
 
 #ifdef _DEBUG
 #include "test.hpp"
@@ -435,6 +436,10 @@ BOOL ShowPopupMenuJson4()
 	//AppendMenu(vctHmenu[0], MF_STRING, WM_TASKBARNOTIFY_MENUITEM_SHOW, (isZHCN ? L"\x663e\x793a" : L"Show"));
 	//AppendMenu(vctHmenu[0], MF_STRING, WM_TASKBARNOTIFY_MENUITEM_HIDE, (isZHCN ? L"\x9690\x85cf" : L"Hide"));
 	//AppendMenu(vctHmenu[0], MF_STRING, WM_TASKBARNOTIFY_MENUITEM_RELOAD, (isZHCN ? L"\x91cd\x65b0\x8f7d\x5165" : L"Reload"));
+	AppendMenu(vctHmenu[0], MF_SEPARATOR, NULL, NULL);
+	AppendMenu(vctHmenu[0], MF_STRING, WM_TASKBARNOTIFY_MENUITEM_EDIT_CONFIG, utf8_to_wstring(menu_ref[mEditConfig]).c_str());
+	AppendMenu(vctHmenu[0], MF_STRING, WM_TASKBARNOTIFY_MENUITEM_RELOAD_CONFIG, utf8_to_wstring(menu_ref[mReloadConfig]).c_str());
+	AppendMenu(vctHmenu[0], MF_STRING, WM_TASKBARNOTIFY_MENUITEM_OPEN_DIR, utf8_to_wstring(menu_ref[mOpenDir]).c_str());
 	AppendMenu(vctHmenu[0], MF_SEPARATOR, NULL, NULL);
 
 	hSubMenu = CreatePopupMenu();
@@ -982,6 +987,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		{
 			restart_default(ghJob);
 		}
+		else if (nID == WM_TASKBARNOTIFY_MENUITEM_EDIT_CONFIG)
+		{
+			HINSTANCE openRet = ShellExecute(NULL, L"open", CONFIG_FILENAMEW, NULL, szPathToExeDir, SW_SHOWNORMAL);
+			if (reinterpret_cast<INT_PTR>(openRet) <= 32)
+			{
+				ShellExecute(NULL, L"open", L"notepad.exe", CONFIG_FILENAMEW, szPathToExeDir, SW_SHOWNORMAL);
+			}
+		}
+		else if (nID == WM_TASKBARNOTIFY_MENUITEM_RELOAD_CONFIG)
+		{
+			reload_config(true);
+		}
+		else if (nID == WM_TASKBARNOTIFY_MENUITEM_OPEN_DIR)
+		{
+			ShellExecute(NULL, L"open", szPathToExeDir, NULL, NULL, SW_SHOWNORMAL);
+		}
 		else if (nID == WM_TASKBARNOTIFY_MENUITEM_EXIT)
 		{
 			/*kill_all(global_stat);
@@ -1270,6 +1291,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			o << wParam << " ok! " << lParam << std::endl;
 		}
 #endif*/
+		break;
+	case WM_CHILD_PROCESS_EXITED:
+		handle_child_process_exited(static_cast<size_t>(wParam), static_cast<uint32_t>(lParam));
 		break;
 	case WM_QUERYENDSESSION:
 		//before_shutdown = 0x233;

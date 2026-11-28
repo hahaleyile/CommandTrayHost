@@ -19,6 +19,11 @@ A command line program monitor systray for Windows
 - Multiple instance of startup and running
 - Hotkey
 - Crontab
+- Per-task nested Job Object for silent and complete process-tree cleanup
+- Built-in lightweight log viewer and rolling log files (`use_builtin_console`, preserves history across restarts, strips ANSI codes, auto-detects UTF-8/ACP)
+- Background exit monitor with tray notifications when a child exits unexpectedly
+- Per-task custom environment variables (`env` and `addition_env_path`)
+- Tray menu shortcuts for Enable/Restart Default items, Edit Config, Reload Config, and Open Directory
 
 # Usage
 
@@ -36,11 +41,17 @@ example configure
             "path": "E:\\program\\kcptun-windows-amd64", // path which includes cmd exe, relative path is ok.
             "cmd": "client_windows_amd64.exe -c client.json", // must contain .exe
             "working_directory": "", // working directory, for client.json path. relative to path usually. start with > symbol to use relative path from CommandTrayHost.exe
-            "addition_env_path": "", //dll search path
-            "use_builtin_console": false, //CREATE_NEW_CONSOLE
+            "addition_env_path": "", // extra directories prepended to PATH
+            "use_builtin_console": false, // true: hide console window, capture stdout/stderr into built-in lightweight log viewer
             "is_gui": false,
             "enabled": true, // run when CommandTrayHost starts
             // Optional
+            "log_file": "logs\\kcptun.log", // rolling log file path (relative to CommandTrayHost.exe)
+            "log_max_size_mb": 5, // max size per log file in MB (default 5)
+            "log_max_files": 3, // max rotated log archives to keep (default 3)
+            "env": { // custom environment variables for this child process
+                "HTTPS_PROXY": "socks5://127.0.0.1:43080"
+            },
             "require_admin": false, // to run as administrator, problems keywords: User Interface Privilege Isolation
             "start_show": false, // whether to show when start process 
             "ignore_all": false, // whether to ignore operation to disable/enable all
@@ -195,6 +206,8 @@ example configure
         "hide_all": "Alt+WIN+Shift+H",
         "show_all": "AlT Win Shift    s",
         "restart_all": "ALT+Win+Shift+U",
+        "enable_default": "Alt+Win+Shift+N", // optional: start only default enabled items
+        "restart_default": "Alt+Win+Shift+M", // optional: restart only default enabled items
         "elevate": "Alt+wIn+Shift+A",
         "exit": "Alt+Win+Shift+X",
         "left_click": "Alt+Win+Shift+L",
@@ -243,7 +256,7 @@ See this file : [CommandTrayHost/CommandTrayHost/language_data.h](https://github
 
 # Help wanted
 
-- [ ] When restart process, keep the history standard output and standard error output in a ConsoleHelper.  That's why there is  a `use_builtin_console`. Maybe I have to inject some code to child process. [ConEmu](https://github.com/Maximus5/ConEmu)
+- [x] When restart process, keep the history standard output and standard error output in a ConsoleHelper. That's why there is a `use_builtin_console`. (Implemented via pipe capture, rolling log files, and built-in lightweight log viewer.)
 
 - [ ] [Elevated Startup](https://stefansundin.github.io/elevatedstartup/)
 

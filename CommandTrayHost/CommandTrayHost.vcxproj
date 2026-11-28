@@ -259,10 +259,12 @@
     <ClInclude Include="filewatcher.h" />
     <ClInclude Include="language.h" />
     <ClInclude Include="language_data.h" />
+    <ClInclude Include="logviewer.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="shutdownblock.h" />
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="targetver.h" />
+    <ClInclude Include="task_runtime.h" />
     <ClInclude Include="test.hpp" />
     <ClInclude Include="trash.hpp" />
     <ClInclude Include="updater.h" />
@@ -277,7 +279,9 @@
     <ClCompile Include="cron.cpp" />
     <ClCompile Include="filewatcher.cpp" />
     <ClCompile Include="language.cpp" />
+    <ClCompile Include="logviewer.cpp" />
     <ClCompile Include="shutdownblock.cpp" />
+    <ClCompile Include="task_runtime.cpp" />
     <ClCompile Include="stdafx.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>

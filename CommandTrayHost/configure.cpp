@@ -5,6 +5,8 @@
 #include "language.h"
 #include "cache.h"
 #include "cron.h"
+#include "task_runtime.h"
+#include "logviewer.h"
 #include <unordered_map>
 #include <unordered_set>
 
@@ -54,6 +56,54 @@ extern TCHAR szPathToExeToken[MAX_PATH * 10];
 extern TCHAR szPathToExeDir[MAX_PATH * 10];
 //extern WCHAR szWindowClass[36];
 //extern HINSTANCE hInst;
+
+static void stop_task_process(size_t task_idx, nlohmann::json& jsp, bool is_update_cache, bool append_stop_log)
+{
+	unregister_task_exit_watch(task_idx, true);
+
+	int64_t handle = jsp["handle"];
+	int64_t pid = jsp["pid"];
+	DWORD timeout = jsp.value("kill_timeout", 200);
+	bool kill_process_tree = jsp.value("kill_process_tree", false);
+	bool use_builtin_console = jsp.value("use_builtin_console", false);
+	HANDLE hProcess = reinterpret_cast<HANDLE>(handle);
+
+	bool killed_by_job = false;
+	if ((kill_process_tree || use_builtin_console) && terminate_and_close_task_job(task_idx))
+	{
+		killed_by_job = true;
+		if (hProcess != NULL)
+		{
+			WaitForSingleObject(hProcess, 1000);
+			CloseHandle(hProcess);
+		}
+		if (is_update_cache && enable_cache && !disable_cache_enabled)
+		{
+			update_cache("enabled", false, cEnabled);
+		}
+	}
+	if (!killed_by_job)
+	{
+#ifdef _DEBUG
+		std::string name_A = jsp["name"];
+		check_and_kill(hProcess, static_cast<DWORD>(pid), timeout, utf8_to_wstring(name_A).c_str(), kill_process_tree, is_update_cache);
+#else
+		check_and_kill(hProcess, static_cast<DWORD>(pid), timeout, kill_process_tree, is_update_cache);
+#endif
+		// Clean up any leftover grandchild processes inside this task's nested job.
+		terminate_and_close_task_job(task_idx);
+	}
+
+	TaskRuntime* rt = get_task_runtime(task_idx);
+	if (rt && rt->logSession)
+	{
+		rt->logSession->StopPipeReader();
+		if (append_stop_log)
+		{
+			rt->logSession->AppendSystemLine(L"[CommandTrayHost] Process stopped.");
+		}
+	}
+}
 
 bool initial_configure()
 {
@@ -847,21 +897,12 @@ rapidjson::SizeType configure_reader(std::string& out)
 	//hot reloading
 	bool config_i_unchanged, enable_hot_reload = (global_stat != nullptr);
 	nlohmann::json* _global_config_i_ref = nullptr;
-	auto lambda_check_hot_reload_unchanged = [&enable_hot_reload, &_global_config_i_ref, &config_i_unchanged](Value& val, PCSTR name)->bool {
+	auto lambda_check_hot_reload_unchanged = [&enable_hot_reload, &_global_config_i_ref, &config_i_unchanged, &cnt](Value& val, PCSTR name)->bool {
 		if (enable_hot_reload && config_i_unchanged)
 		{
 			if ((*_global_config_i_ref)[name].get<std::string>() != val[name].GetString())
 			{
-				int64_t handle = (*_global_config_i_ref)["handle"];
-				int64_t pid = (*_global_config_i_ref)["pid"];
-				DWORD timeout = _global_config_i_ref->value("kill_timeout", 200);
-				bool kill_process_tree = _global_config_i_ref->value("kill_process_tree", false);
-#ifdef _DEBUG
-				std::string name_A = (*_global_config_i_ref)["name"];
-				check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, utf8_to_wstring(name_A).c_str(), kill_process_tree, false);
-#else
-				check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, kill_process_tree, false);
-#endif
+				stop_task_process(static_cast<size_t>(cnt), *_global_config_i_ref, false, true);
 				config_i_unchanged = false;
 			}
 		}
@@ -952,6 +993,23 @@ rapidjson::SizeType configure_reader(std::string& out)
 			return exclusion_id > 0;
 		},},
 		{ "kill_process_tree", iBoolType, true, nullptr, },
+		{ "env", iObjectType, true, [](Value& val, PCSTR name)->bool {
+			for (auto it = val[name].MemberBegin(); it != val[name].MemberEnd(); ++it)
+			{
+				if (!it->value.IsString())
+				{
+					return false;
+				}
+			}
+			return true;
+		}, },
+		{ "log_file", iStringType, true, lambda_remove_empty_string, },
+		{ "log_max_size_mb", iNumberType, true, [](Value& val, PCSTR name)->bool {
+			return val[name].GetDouble() > 0.0;
+		}, },
+		{ "log_max_files", iIntType, true, [](Value& val, PCSTR name)->bool {
+			return val[name].GetInt() > 0;
+		}, },
 	};
 	PCSTR const global_menu[][2] = { // order is important, commandtrayhost marked word: 4bfsza3ay
 		// with hotkey
@@ -972,6 +1030,9 @@ rapidjson::SizeType configure_reader(std::string& out)
 		{ u8"帮助", u8"Help" },
 		{ u8"检查更新...", u8"Check for Updates..." },
 		{ u8"停泊窗口", u8"Docked Windows" },
+		{ u8"编辑配置", u8"Edit Config" },
+		{ u8"重载配置", u8"Reload Config" },
+		{ u8"打开目录", u8"Open Directory" },
 	};
 	auto lambda_menu_check = [&global_menu, &configs_menu, &d, &allocator](Value& val, PCSTR name)->bool {
 		auto& menu_ref = d["menu"];
@@ -2054,6 +2115,8 @@ int init_global(HANDLE& ghJob, HICON& hIcon)
 
 	}
 
+	sync_task_runtimes(*global_configs_pointer, reload_config_with_cache);
+
 	return 1;
 }
 
@@ -2168,6 +2231,11 @@ void update_hwnd_all()
 	bool all_get = true;
 	for (auto& i : *global_configs_pointer)
 	{
+		if (i.value("use_builtin_console", false))
+		{
+			cache_config_cursor++;
+			continue;
+		}
 		if (true == i["en_job"])
 		{
 			HWND hWnd = get_hwnd_from_json(i);
@@ -2540,6 +2608,7 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 		bool is_running = static_cast<bool>(itm["running"]);
 		bool is_show = static_cast<bool>(itm["show"]);
 		bool is_en_job = static_cast<bool>(itm["en_job"]);
+		const bool use_builtin_console = itm.value("use_builtin_console", false);
 
 		int64_t handle = itm["handle"];
 		if (is_running)
@@ -2548,21 +2617,26 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 			BOOL retValue = GetExitCodeProcess(reinterpret_cast<HANDLE>(handle), &lpExitCode);
 			if (retValue != 0 && lpExitCode != STILL_ACTIVE)
 			{
+				unregister_task_exit_watch(static_cast<size_t>(i), true);
 				if (handle != 0)
 				{
 					CloseHandle(reinterpret_cast<HANDLE>(handle));
 				}
+				close_task_job_handle(static_cast<size_t>(i));
 				itm["running"] = false;
 				itm["en_job"] = false;
 				itm["handle"] = 0;
 				itm["pid"] = -1;
-				itm["hwnd"] = 0;
-				itm["win_num"] = 0;
-				itm["show"] = false;
+				if (!use_builtin_console)
+				{
+					itm["hwnd"] = 0;
+					itm["win_num"] = 0;
+					itm["show"] = false;
+					is_show = false;
+				}
 				itm["enabled"] = false;
 
 				is_running = false;
-				is_show = false;
 				is_enabled = false;
 			}
 			else // dock hotkey may affect on this
@@ -2575,6 +2649,31 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 						itm["show"] = !is_show;
 						is_show = !is_show;
 					}
+				}
+			}
+		}
+
+		bool has_builtin_log = false;
+		if (use_builtin_console)
+		{
+			TaskRuntime* rt = get_task_runtime(static_cast<size_t>(i));
+			if (rt && rt->logSession)
+			{
+				has_builtin_log = rt->logSession->HasContent() || (rt->logSession->GetViewerHwnd() != NULL);
+				HWND vHwnd = rt->logSession->GetViewerHwnd();
+				if (vHwnd != NULL)
+				{
+					bool vis = IsWindowVisible(vHwnd) != FALSE;
+					if (is_show != vis)
+					{
+						itm["show"] = vis;
+						is_show = vis;
+					}
+				}
+				else
+				{
+					is_show = false;
+					itm["show"] = false;
 				}
 			}
 		}
@@ -2607,6 +2706,10 @@ void get_command_submenu(std::vector<HMENU>& outVcHmenu)
 		{
 			UINT uflag;
 			if (j == 1)
+			{
+				uflag = MF_STRING;
+			}
+			else if (j == 0 && use_builtin_console && (is_enabled || has_builtin_log))
 			{
 				uflag = MF_STRING;
 			}
@@ -2720,13 +2823,14 @@ void create_process(
 		wcslen(working_directory)
 	);
 
-	LPVOID env = NULL;
+	std::vector<wchar_t> envBlock;
+	LPVOID env = build_task_environment_block(jsp, envBlock) ? envBlock.data() : NULL;
+	const size_t task_idx = find_config_index(jsp);
+	const bool use_builtin_console = jsp.value("use_builtin_console", false);
 
 	bool is_running = jsp["running"];
 	if (is_running)
 	{
-		int64_t handle = jsp["handle"];
-		int64_t pid = jsp["pid"];
 		if (enable_cache && (!disable_cache_position || !disable_cache_size || !disable_cache_alpha))
 		{
 			if (true == jsp["en_job"])
@@ -2739,16 +2843,8 @@ void create_process(
 			}
 		}
 
-		LOGMESSAGE(L"pid:%d process running, now kill it\n", pid);
-
-		DWORD timeout = jsp.value("kill_timeout", 200);
-		bool kill_process_tree = jsp.value("kill_process_tree", false);
-#ifdef _DEBUG
-		std::string name_A = jsp["name"];
-		check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, utf8_to_wstring(name_A).c_str(), kill_process_tree, false);
-#else
-		check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, kill_process_tree, false);
-#endif
+		LOGMESSAGE(L"pid:%d process running, now kill it\n", jsp["pid"].get<int64_t>());
+		stop_task_process(task_idx, jsp, false, false);
 	}
 
 	/*bool not_host_by_commandtrayhost = false, not_monitor_by_commandtrayhost = false;
@@ -2915,15 +3011,56 @@ void create_process(
 
 	// https://stackoverflow.com/questions/53208/how-do-i-automatically-destroy-child-processes-in-windows
 	// Launch child process - example is notepad.exe
+	HANDLE hPipeRead = NULL;
+	HANDLE hPipeWrite = NULL;
+	HANDLE hNulIn = NULL;
+	BOOL bInheritHandles = FALSE;
+	DWORD dwCreationFlags = CREATE_NEW_CONSOLE | CREATE_SUSPENDED;
+	if (env != NULL)
+	{
+		dwCreationFlags |= CREATE_UNICODE_ENVIRONMENT;
+	}
+
+	const bool use_pipe_capture = use_builtin_console && !require_admin && !not_host_by_commandtrayhost;
+	if (use_pipe_capture)
+	{
+		SECURITY_ATTRIBUTES sa = {};
+		sa.nLength = sizeof(sa);
+		sa.bInheritHandle = TRUE;
+		if (CreatePipe(&hPipeRead, &hPipeWrite, &sa, 0))
+		{
+			SetHandleInformation(hPipeRead, HANDLE_FLAG_INHERIT, 0);
+			hNulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+			if (hNulIn == INVALID_HANDLE_VALUE) hNulIn = NULL;
+
+			si.dwFlags |= STARTF_USESTDHANDLES;
+			si.hStdOutput = hPipeWrite;
+			si.hStdError = hPipeWrite;
+			si.hStdInput = hNulIn;
+			bInheritHandles = TRUE;
+			dwCreationFlags = (dwCreationFlags & ~CREATE_NEW_CONSOLE) | CREATE_NO_WINDOW;
+		}
+	}
+
 	BOOL bCreateOk = FALSE;
 	if (false == require_admin)
 	{
-		bCreateOk = CreateProcess(NULL, commandLine, NULL, NULL, FALSE, CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB, NULL, working_directory, &si, &pi);
+		bCreateOk = CreateProcess(NULL, commandLine, NULL, NULL, bInheritHandles, dwCreationFlags | CREATE_BREAKAWAY_FROM_JOB, env, working_directory, &si, &pi);
 		if (!bCreateOk && GetLastError() == ERROR_ACCESS_DENIED)
 		{
 			// Windows 8+ supports nested Job Objects; fallback when parent Job disallows breakaway.
-			bCreateOk = CreateProcess(NULL, commandLine, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, working_directory, &si, &pi);
+			bCreateOk = CreateProcess(NULL, commandLine, NULL, NULL, bInheritHandles, dwCreationFlags, env, working_directory, &si, &pi);
 		}
+	}
+	if (hPipeWrite != NULL)
+	{
+		CloseHandle(hPipeWrite);
+		hPipeWrite = NULL;
+	}
+	if (hNulIn != NULL)
+	{
+		CloseHandle(hNulIn);
+		hNulIn = NULL;
 	}
 	if (bCreateOk)
 	{
@@ -2932,20 +3069,8 @@ void create_process(
 			LOGMESSAGE(L"hProcess:0x%x dwProcessId:%d\n", pi.hProcess, pi.dwProcessId);
 			jsp["handle"] = reinterpret_cast<int64_t>(pi.hProcess);
 			jsp["pid"] = static_cast<int64_t>(pi.dwProcessId);
-			// current hWnd is always 0. We should call GetHwnd later
-			//size_t num_of_windows = 0;
-			//Sleep(1000);
-			//HWND hWnd = GetHwnd(pi.hProcess, num_of_windows);
-			//LOGMESSAGE(L"%s hWnd:0x%x\n", name.c_str(), hWnd);
-			//jsp["hwnd"] = reinterpret_cast<int64_t>(hWnd);
-			//jsp["win_num"] = static_cast<int>(num_of_windows);
 			jsp["running"] = true;
 			jsp["enabled"] = true;
-			//if (json_object_has_member(jsp, "alpha"))
-			//{
-			//	set_wnd_alpha(hWnd, jsp["alpha"]);
-			//}
-			//if (start_show) show_hide_toggle(jsp); //hwnd is still 0
 			update_cache_enabled_start_show(true, start_show);
 
 			if (ghJob)
@@ -2958,16 +3083,53 @@ void create_process(
 				else
 				{
 					jsp["en_job"] = true;
-					if (start_show)
-					{
-						extern HWND hWnd;
-						LOGMESSAGE(L"HWND hWnd:%d\n", hWnd);
-						start_show_timer_tick_cnt = 0;
-						SetTimer(hWnd, VM_TIMER_CREATEPROCESS_SHOW, 200, NULL);
-					}
-
 				}
 			}
+
+			// Assign to per-task nested Job Object for silent, clean process-tree teardown.
+			HANDLE hTaskJob = create_task_job_object(task_idx);
+			if (hTaskJob != NULL && 0 == AssignProcessToJobObject(hTaskJob, pi.hProcess))
+			{
+				close_task_job_handle(task_idx);
+			}
+
+			if (use_pipe_capture && hPipeRead != NULL)
+			{
+				LogSession* session = ensure_task_log_session(task_idx, jsp);
+				if (session)
+				{
+					bool hadHistory = session->HasContent();
+					std::wstring banner = hadHistory
+						? (L"[CommandTrayHost] --- Restarted (PID: " + std::to_wstring(pi.dwProcessId) + L") ---")
+						: (L"[CommandTrayHost] --- Started (PID: " + std::to_wstring(pi.dwProcessId) + L") ---");
+					session->AppendSystemLine(banner);
+					session->AttachPipe(hPipeRead);
+					hPipeRead = NULL;
+					bool keepVisible = start_show || (session->GetViewerHwnd() != NULL && IsWindowVisible(session->GetViewerHwnd()));
+					if (keepVisible)
+					{
+						show_hide_task_log_viewer(task_idx, jsp, true);
+					}
+					else
+					{
+						HWND vHwnd = session->GetViewerHwnd();
+						jsp["hwnd"] = reinterpret_cast<int64_t>(vHwnd);
+						jsp["win_num"] = vHwnd ? 1 : 0;
+						jsp["show"] = false;
+					}
+				}
+			}
+			else if (jsp.value("en_job", false) && start_show)
+			{
+				extern HWND hWnd;
+				LOGMESSAGE(L"HWND hWnd:%d\n", hWnd);
+				start_show_timer_tick_cnt = 0;
+				SetTimer(hWnd, VM_TIMER_CREATEPROCESS_SHOW, 200, NULL);
+			}
+
+			ResumeThread(pi.hThread);
+			extern HWND hWnd;
+			register_task_exit_watch(task_idx, pi.hProcess, hWnd);
 		}
 		else
 		{
@@ -2978,14 +3140,23 @@ void create_process(
 					msg_prompt(/*NULL,*/ L"Could not AssignProcessToObject", L"Error", MB_OK | MB_ICONERROR);
 				}
 			}
+			ResumeThread(pi.hThread);
 			CloseHandle(pi.hProcess);
 		}
-		// Can we free handles now? Not sure about this.
-		//CloseHandle(pi.hProcess); // Now I save all hProcess, so we don't need to close it now.
+		if (hPipeRead != NULL)
+		{
+			CloseHandle(hPipeRead);
+			hPipeRead = NULL;
+		}
 		CloseHandle(pi.hThread);
 	}
 	else
 	{
+		if (hPipeRead != NULL)
+		{
+			CloseHandle(hPipeRead);
+			hPipeRead = NULL;
+		}
 
 		DWORD error_code = GetLastError();
 		LOGMESSAGE(L"CreateProcess Failed. error_code:0x%x\n", error_code);
@@ -3100,11 +3271,10 @@ void disable_enable_menu(nlohmann::json& jsp, HANDLE ghJob, bool runas_admin)
 	bool is_enabled = jsp["enabled"];
 	if (false == runas_admin && is_enabled)
 	{
+		size_t task_idx = find_config_index(jsp);
 		bool is_running = jsp["running"];
 		if (is_running)
 		{
-			int64_t handle = jsp["handle"];
-			int64_t pid = jsp["pid"];
 			if (enable_cache && (!disable_cache_position || !disable_cache_size || !disable_cache_alpha))
 			{
 				if (true == jsp["en_job"])
@@ -3117,24 +3287,19 @@ void disable_enable_menu(nlohmann::json& jsp, HANDLE ghJob, bool runas_admin)
 				}
 			}
 
-			LOGMESSAGE(L"pid:%d disable_menu process running, now kill it\n", pid);
-
-			DWORD timeout = jsp.value("kill_timeout", 200);
-			bool kill_process_tree = jsp.value("kill_process_tree", false);
-#ifdef _DEBUG
-			std::string name = jsp["name"];
-			check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, utf8_to_wstring(name).c_str(), kill_process_tree);
-#else
-			check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, kill_process_tree);
-#endif
+			LOGMESSAGE(L"pid:%d disable_menu process running, now kill it\n", jsp["pid"].get<int64_t>());
+			stop_task_process(task_idx, jsp, true, true);
 		}
 		jsp["handle"] = 0;
 		jsp["pid"] = -1;
-		jsp["hwnd"] = 0;
-		jsp["win_num"] = 0;
+		if (!jsp.value("use_builtin_console", false))
+		{
+			jsp["hwnd"] = 0;
+			jsp["win_num"] = 0;
+			jsp["show"] = false;
+		}
 		jsp["en_job"] = false;
 		jsp["running"] = false;
-		jsp["show"] = false;
 		jsp["enabled"] = false;
 		jsp["disabled_by_all"] = false;
 	}
@@ -3252,6 +3417,23 @@ void hideshow_all(bool is_hideall)
 	cache_config_cursor = 0;
 	for (auto& itm : (*global_configs_pointer))
 	{
+		if (itm.value("use_builtin_console", false))
+		{
+			TaskRuntime* rt = get_task_runtime(static_cast<size_t>(cache_config_cursor));
+			bool hasViewerOrRunning = itm["running"].get<bool>() || (rt && rt->logSession && rt->logSession->GetViewerHwnd() != NULL);
+			if (hasViewerOrRunning)
+			{
+				bool is_show = (rt && rt->logSession && rt->logSession->GetViewerHwnd() != NULL)
+					? (IsWindowVisible(rt->logSession->GetViewerHwnd()) != FALSE)
+					: itm["show"].get<bool>();
+				if (is_show == is_hideall)
+				{
+					show_hide_task_log_viewer(static_cast<size_t>(cache_config_cursor), itm, !is_show);
+				}
+			}
+			cache_config_cursor++;
+			continue;
+		}
 		if (itm["running"])
 		{
 			bool is_show = itm["show"];
@@ -3268,26 +3450,6 @@ void hideshow_all(bool is_hideall)
 				{
 					update_cache("start_show", !is_show, cShow);
 				}
-
-				/*HWND hWnd = reinterpret_cast<HWND>(itm["hwnd"].get<int64_t>());
-				LOGMESSAGE(L"num_of_windows size: %d\n", num_of_windows);
-				if (num_of_windows > 0)
-				{
-					*//*if (is_hideall && is_show)
-					{
-						ShowWindow(Info.Windows[0], SW_HIDE);
-						itm["show"] = false;
-					}
-					else if (!is_hideall && !is_show)
-					{
-						ShowWindow(Info.Windows[0], SW_SHOW);
-						itm["show"] = true;
-					}*//*
-					// 本来是上面的代码，经过外层的(is_show == is_hideall)优化后，这里也可以简化
-					ShowWindow(Info.Windows[0], is_show ? SW_HIDE : SW_SHOW);
-					itm["show"] = !is_show;
-					update_cache_position_size(Info.Windows[0]);
-				}*/
 			}
 		}
 		cache_config_cursor++;
@@ -3304,7 +3466,13 @@ void left_click_toggle()
 	for (auto& m : *global_left_click_pointer)
 	{
 		int idx = m;
-		if (true == jsps[idx]["running"])
+		bool canToggle = (true == jsps[idx]["running"]);
+		if (!canToggle && jsps[idx].value("use_builtin_console", false))
+		{
+			TaskRuntime* rt = get_task_runtime(static_cast<size_t>(idx));
+			canToggle = (rt && rt->logSession && (rt->logSession->HasContent() || rt->logSession->GetViewerHwnd() != NULL));
+		}
+		if (canToggle)
 		{
 			cache_config_cursor = idx;
 			show_hide_toggle(jsps[idx]);
@@ -3380,6 +3548,20 @@ void select_file(nlohmann::json& jsp)
 
 void show_hide_toggle(nlohmann::json& jsp)
 {
+	if (jsp.value("use_builtin_console", false))
+	{
+		size_t task_idx = find_config_index(jsp);
+		TaskRuntime* rt = get_task_runtime(task_idx);
+		bool currentlyVisible = (rt && rt->logSession && rt->logSession->GetViewerHwnd() != NULL)
+			? (IsWindowVisible(rt->logSession->GetViewerHwnd()) != FALSE)
+			: false;
+		if (!jsp["running"].get<bool>() && !(rt && rt->logSession && (rt->logSession->HasContent() || rt->logSession->GetViewerHwnd() != NULL)))
+		{
+			return;
+		}
+		show_hide_task_log_viewer(task_idx, jsp, !currentlyVisible);
+		return;
+	}
 	if (jsp["running"] == false)return;
 	bool is_show = jsp["show"];
 	bool is_en_job = jsp["en_job"];
@@ -3626,26 +3808,17 @@ void kill_all(bool is_exit/* = true*/, int exclusion_id)
 					continue;
 				}
 			}
-			int64_t handle = itm["handle"];
-			int64_t pid = itm["pid"];
-
-			LOGMESSAGE(L"pid:%d process running, now kill it\n", pid);
-
-			DWORD timeout = itm.value("kill_timeout", 200);
-			bool kill_process_tree = itm.value("kill_process_tree", false);
-#ifdef _DEBUG
-			const std::string name = itm["name"];
-
-			check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, utf8_to_wstring(name).c_str(), kill_process_tree, !is_exit);
-#else
-			check_and_kill(reinterpret_cast<HANDLE>(handle), static_cast<DWORD>(pid), timeout, kill_process_tree, !is_exit);
-#endif
+			LOGMESSAGE(L"pid:%d process running, now kill it\n", itm["pid"].get<int64_t>());
+			stop_task_process(static_cast<size_t>(cache_config_cursor), itm, !is_exit, !is_exit);
 			if (is_exit == false)
 			{
 				itm["handle"] = 0;
 				itm["pid"] = -1;
 				itm["running"] = false;
-				itm["show"] = false;
+				if (!itm.value("use_builtin_console", false))
+				{
+					itm["show"] = false;
+				}
 				itm["enabled"] = false;
 				itm["disabled_by_all"] = (exclusion_id == 0);
 				update_cache_enabled_start_show(false, false);

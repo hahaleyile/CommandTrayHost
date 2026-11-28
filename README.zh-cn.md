@@ -20,6 +20,11 @@ Windows命令行程序运行监控系统托盘管理工具
 - 多实例运行与开机启动支持
 - 热键支持
 - Crontab计划任务
+- 每任务独立嵌套 Job Object，停用/重启时静默彻底清理整棵子进程树
+- 内置轻量日志查看器与滚动日志文件（`use_builtin_console: true`，自动剥离 ANSI 颜色码、识别 UTF-8/GBK，重启保留历史日志）
+- 后台零轮询监听子进程意外退出并弹出托盘通知
+- 支持每个任务单独配置环境变量（`env` 与 `addition_env_path`）
+- 托盘右键新增「启动默认项 / 重启默认项」及「编辑配置 / 重载配置 / 打开目录」快捷入口
 
 # 使用
 
@@ -40,11 +45,17 @@ Windows命令行程序运行监控系统托盘管理工具
             "path": "E:\\program\\kcptun-windows-amd64", // cmd的exe所在目录,相对路径是可以的，参考目录是CommandTrayHost.exe所在目录
             "cmd": "client_windows_amd64.exe -c client.json", // cmd命令，必须含有.exe
             "working_directory": "", // 命令行的工作目录，比如这里的client.json，如果是相对路径，>开头意味着相对于CommandTrayHost.exe，否则相对于path。
-            "addition_env_path": "", // dll搜索目录，暂时没用到
-            "use_builtin_console": false, // 是否用CREATE_NEW_CONSOLE，暂时没用到
+            "addition_env_path": "", // 额外前置到子进程 PATH 的目录
+            "use_builtin_console": false, // true: 无黑框后台运行，捕获输出到内置轻量日志查看器
             "is_gui": false, // 是否是 GUI图形界面程序，暂时没用到
             "enabled": true, // 是否当CommandTrayHost启动时，自动开始运行
             // 下面的是可选参数
+            "log_file": "logs\\kcptun.log", // 滚动日志文件路径（相对 CommandTrayHost.exe 所在目录）
+            "log_max_size_mb": 5, // 单个日志文件最大体积（MB，默认 5）
+            "log_max_files": 3, // 最多保留的滚动归档份数（默认 3）
+            "env": { // 为该子进程单独注入的环境变量
+                "HTTPS_PROXY": "socks5://127.0.0.1:43080"
+            },
             "require_admin": false, // 是否要用管理员运行,当CommandTrayHost不是以管理员运行的情况下，显示/隐藏会失效，其他功能正常。
             "start_show": false, // 是否以显示(而不是隐藏)的方式启动子程序
             "ignore_all": false, // 是否忽略全部启用禁用操作。当为true时，全部启用菜单对本程序无效
@@ -200,6 +211,8 @@ Windows命令行程序运行监控系统托盘管理工具
         "hide_all": "Alt+WIN+Shift+H",
         "show_all": "AlT Win Shift    s",
         "restart_all": "ALT+Win+Shift+U",
+        "enable_default": "Alt+Win+Shift+N", // 可选：仅启动默认 enabled 的项
+        "restart_default": "Alt+Win+Shift+M", // 可选：仅重启默认 enabled 的项
         "elevate": "Alt+wIn+Shift+a",
         "exit": "Alt+Win+Shift+X",
         "left_click": "Alt+Win+Shift+L",
@@ -251,7 +264,7 @@ Windows命令行程序运行监控系统托盘管理工具
 
 # TODO
 
-- [ ] 现在一旦重启某个应用，那么之前的窗口就会被关掉，然后重新开启一个。这样之前的日志就丢失了。希望对每个应用，启动一个独立辅助Console，即使重新启动应用，历史日志(标准IO输出)依然可以保留。 `use_builtin_console`就是用来做这个用途的。可以参考的有 [ConEmu](https://github.com/Maximus5/ConEmu)，看上去必须要注入子进程，将其标准IO导入到ConsoleHelper才行。
+- [x] 现在一旦重启某个应用，那么之前的窗口就会被关掉，然后重新开启一个。这样之前的日志就丢失了。希望对每个应用，启动一个独立辅助Console，即使重新启动应用，历史日志(标准IO输出)依然可以保留。`use_builtin_console`就是用来做这个用途的。（已通过管道捕获 + 滚动日志文件 + 内置轻量日志查看器实现）
 
 - [ ] 尝试集成 [Elevated Startup](https://stefansundin.github.io/elevatedstartup/)
 

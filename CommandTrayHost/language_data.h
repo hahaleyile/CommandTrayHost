@@ -40,7 +40,11 @@ const nlohmann::json language_data = u8R"json({
         "You just edit config.json!\n\nChoose Yes to clear cache\n\nChoose No to keep expired cache.":"You just edit config.json!\n\nChoose Yes to clear cache\n\nChoose No to keep expired cache.",
         "\n\nChoose Cancel to do nothing": "\n\nChoose Cancel to do nothing",
         "Check for Updates...": "Check for Updates...",
-        "New version found! Download?\n\n": "New version found! Download?\n\n"
+        "New version found! Download?\n\n": "New version found! Download?\n\n",
+        "Edit Config": "Edit Config",
+        "Reload Config": "Reload Config",
+        "Open Directory": "Open Directory",
+        "exited unexpectedly": "exited unexpectedly"
     }
 })json"_json;
 
