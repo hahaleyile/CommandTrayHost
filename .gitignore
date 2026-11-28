@@ -293,3 +293,7 @@ vcpkg_installed/
 Thumbs.db
 Desktop.ini
 
+# Runtime config and cache
+config.json
+command_tray_host.cache
+
