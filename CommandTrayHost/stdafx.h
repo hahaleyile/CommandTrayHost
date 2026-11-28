@@ -5,6 +5,17 @@
 
 #pragma once
 
+#define CTH_WIDEN2(x) L##x
+#define CTH_WIDEN(x) CTH_WIDEN2(x)
+#define CTH_STRINGIZE2(x) #x
+#define CTH_STRINGIZE(x) CTH_STRINGIZE2(x)
+
+// Evaluate repo override before any Windows/project macros (such as CommandTrayHost) are defined.
+#ifdef CTH_UPDATE_REPO
+static constexpr wchar_t kCthOverrideUpdateUrl[] =
+	L"https://api.github.com/repos/" CTH_WIDEN(CTH_STRINGIZE(CTH_UPDATE_REPO)) L"/releases";
+#endif
+
 #include "targetver.h"
 
 #define WIN32_LEAN_AND_MEAN             // Exclude rarely-used stuff from Windows headers
@@ -18,7 +29,6 @@
 #include <tchar.h>
 #include <wchar.h>
 
-#include <wininet.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <io.h>
@@ -101,7 +111,11 @@ void log_message(PCSTR, PCSTR, int, PCWSTR, ...);
 #define CACHE_FILENAMEA "command_tray_host.cache"
 #define CONFIG_FILENAMEA "config.json"
 
+#ifdef CTH_VERSION_STR
+#define VERSION_NUMS CTH_WIDEN(CTH_STRINGIZE(CTH_VERSION_STR))
+#elif !defined(VERSION_NUMS)
 #define VERSION_NUMS L"2.0.0"
+#endif
 
 #define MAX_MENU_LEVEL_LIMIT	40
 
@@ -109,9 +123,13 @@ void log_message(PCSTR, PCSTR, int, PCWSTR, ...);
 #define BUILD_TIME_EN __TIMESTAMP__
 
 #define UPDATE_TEMP_DIR L"temp"
+#ifdef CTH_UPDATE_REPO
+#define UPDATE_URL kCthOverrideUpdateUrl
+#elif !defined(UPDATE_URL)
 #if VER_PRODUCTBUILD == 7600
 #define UPDATE_URL L"http://api.rexdf.org/github/repos/rexdf/CommandTrayHost/releases"
 #else
 #define UPDATE_URL L"https://api.github.com/repos/rexdf/CommandTrayHost/releases"
+#endif
 #endif
 

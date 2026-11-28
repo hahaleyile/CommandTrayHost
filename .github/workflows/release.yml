@@ -1,0 +1,192 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.4.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Release Binaries (x64 / x86)
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version from tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $verStr = $tag.TrimStart('v', 'V')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$verStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release tag=$tag version=$verStr"
+
+      - name: Update version metadata in CommandTrayHost.rc (UTF-8 without BOM)
+        shell: pwsh
+        run: |
+          $verStr = "${{ steps.ver.outputs.version }}"
+          if ($verStr -match '^(\d+)\.(\d+)(?:\.(\d+))?(?:[.-]b?(\d+))?') {
+            $v1 = $Matches[1]
+            $v2 = $Matches[2]
+            $v3 = if ($Matches[3]) { $Matches[3] } else { "0" }
+            $v4 = if ($Matches[4]) { $Matches[4] } else { "0" }
+            $rcPath = (Resolve-Path "CommandTrayHost\CommandTrayHost.rc").Path
+            $rc = [System.IO.File]::ReadAllText($rcPath, [System.Text.Encoding]::UTF8)
+            $rc = [regex]::Replace($rc, '(?m)^(\s*FILEVERSION\s+)\d+,\s*\d+,\s*\d+,\s*\d+', "`${1}$v1,$v2,$v3,$v4")
+            $rc = [regex]::Replace($rc, '(?m)^(\s*PRODUCTVERSION\s+)\d+,\s*\d+,\s*\d+,\s*\d+', "`${1}$v1,$v2,$v3,$v4")
+            $rc = [regex]::Replace($rc, '(?m)^(\s*VALUE\s+"FileVersion",\s*")[^"]+(")', "`${1}$v1, $v2, $v3, $v4`$2")
+            $rc = [regex]::Replace($rc, '(?m)^(\s*VALUE\s+"ProductVersion",\s*")[^"]+(")', "`${1}$v1, $v2, $v3, $v4`$2")
+            [System.IO.File]::WriteAllText($rcPath, $rc, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "Updated CommandTrayHost.rc to $v1.$v2.$v3.$v4"
+          }
+
+      - name: Setup MSBuild and detect PlatformToolset
+        id: vs
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          $msbuild = Join-Path $vsPath "MSBuild\Current\Bin\MSBuild.exe"
+          $vctools = Get-ChildItem (Join-Path $vsPath "MSBuild\Microsoft\VC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $toolset = switch ($vctools.Name) {
+            "v180" { "v145" }
+            "v170" { "v143" }
+            "v160" { "v142" }
+            default { "v143" }
+          }
+          "msbuild=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "toolset=$toolset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "vs_path=$vsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Enable vcpkg user integration
+        shell: pwsh
+        run: |
+          $vcpkgExe = Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"
+          & $vcpkgExe integrate install
+
+      - name: Build Release|x64 and Release|x86
+        shell: pwsh
+        run: |
+          & "${{ steps.vs.outputs.msbuild }}" CommandTrayHost.sln /t:Build `
+            /p:Configuration=Release /p:Platform=x64 `
+            /p:PlatformToolset=${{ steps.vs.outputs.toolset }} `
+            /p:CthUpdateRepo=${{ github.repository }} `
+            /p:CthVersionStr=${{ steps.ver.outputs.version }} /v:minimal
+          & "${{ steps.vs.outputs.msbuild }}" CommandTrayHost.sln /t:Build `
+            /p:Configuration=Release /p:Platform=x86 `
+            /p:PlatformToolset=${{ steps.vs.outputs.toolset }} `
+            /p:CthUpdateRepo=${{ github.repository }} `
+            /p:CthVersionStr=${{ steps.ver.outputs.version }} /v:minimal
+
+      - name: Build Updater C++ Unit Test Binary
+        shell: cmd
+        run: |
+          call "${{ steps.vs.outputs.vs_path }}\VC\Auxiliary\Build\vcvars64.bat"
+          if not exist "release-artifacts\unit" mkdir "release-artifacts\unit"
+          if not exist "%TEMP%\cth_unit_obj" mkdir "%TEMP%\cth_unit_obj"
+          cl /nologo /EHsc /W3 /DUNICODE /D_UNICODE /I CommandTrayHost /I third_party\ccronexpr /I vcpkg_installed\x64-windows\x64-windows\include /I vcpkg_installed\x64-windows\include /I CommandTrayHost\vcpkg_installed\x64-windows\x64-windows\include /Fo"%TEMP%\cth_unit_obj\\" /Fe"release-artifacts\unit\test_updater_unit.exe" tests\test_updater_unit.cpp CommandTrayHost\updater.cpp /link user32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib winhttp.lib bcrypt.lib
+
+      - name: Stage Release Binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release-artifacts\CommandTrayHost-x64, release-artifacts\CommandTrayHost-x86 -Force | Out-Null
+          Copy-Item x64\Release\CommandTrayHost.exe release-artifacts\CommandTrayHost-x64\CommandTrayHost.exe
+          Copy-Item Release\CommandTrayHost.exe release-artifacts\CommandTrayHost-x86\CommandTrayHost.exe
+
+      - name: Upload Release Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries-${{ steps.ver.outputs.tag }}
+          path: release-artifacts/
+
+  unit-test:
+    name: Release Gate - Unit Tests
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Download Release Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ needs.build.outputs.tag }}
+          path: release-artifacts
+
+      - name: Run Updater C++ Unit Tests (U1-U20)
+        shell: pwsh
+        run: |
+          & (Resolve-Path release-artifacts\unit\test_updater_unit.exe).Path
+
+  e2e-test:
+    name: Release Gate - E2E Tests
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout test scripts
+        uses: actions/checkout@v4
+
+      - name: Download Release Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ needs.build.outputs.tag }}
+          path: release-artifacts
+
+      - name: Run Full E2E Regression Suite on Release|x64 (T1-T32)
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\run_all.ps1 `
+            -ExePath (Resolve-Path release-artifacts\CommandTrayHost-x64\CommandTrayHost.exe).Path `
+            -ExpectedUpdateUrl "https://api.github.com/repos/${{ github.repository }}/releases"
+
+      - name: Run Security E2E Verification on Release|x86 (T30-T32)
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_step3_security.ps1 `
+            -ExePath (Resolve-Path release-artifacts\CommandTrayHost-x86\CommandTrayHost.exe).Path `
+            -ExpectedUpdateUrl "https://api.github.com/repos/${{ github.repository }}/releases"
+
+  publish:
+    name: Package & Publish GitHub Release
+    needs: [ build, unit-test, e2e-test ]
+    runs-on: windows-latest
+    steps:
+      - name: Download Release Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ needs.build.outputs.tag }}
+          path: release-artifacts
+
+      - name: Package Release Archive and Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.build.outputs.tag }}"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $zipName = "CommandTrayHost-$tag.zip"
+          $zipPath = Join-Path (Resolve-Path dist).Path $zipName
+          Compress-Archive -Path release-artifacts\CommandTrayHost-x64, release-artifacts\CommandTrayHost-x86 -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path (Resolve-Path dist).Path "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $zipName`n", (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Packaged $zipName (SHA-256: $hash)"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/CommandTrayHost-${{ needs.build.outputs.tag }}.zip
+            dist/SHA256SUMS.txt

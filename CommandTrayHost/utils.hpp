@@ -10,6 +10,7 @@ std::wstring get_abs_working_directory(const std::wstring& path_wstring, const s
 bool printf_to_bufferA(char* dst, size_t max_len, size_t& cursor, PCSTR fmt, ...);
 
 int64_t FileSize(PCWSTR);
+bool remove_directory_recursive(PCWSTR dirPath);
 
 bool json_object_has_member(const nlohmann::json&, PCSTR);
 

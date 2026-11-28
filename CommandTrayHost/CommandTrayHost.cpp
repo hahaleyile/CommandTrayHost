@@ -251,6 +251,7 @@ BOOL DeleteTrayIcon()
 }
 
 #ifdef _DEBUG2
+#include <wininet.h>
 LPCTSTR GetWindowsProxy()
 {
 	static WCHAR szProxy[1024] = { 0 };
@@ -1402,6 +1403,21 @@ BOOL CheckArgument()
 
 int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow)
 {
+	// Harden DLL search path early to prevent DLL hijacking from current/app directory.
+	{
+		typedef BOOL(WINAPI* SetDefaultDllDirectoriesFn)(DWORD);
+		HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+		if (hKernel32 != NULL)
+		{
+			SetDefaultDllDirectoriesFn pSetDefaultDllDirectories =
+				reinterpret_cast<SetDefaultDllDirectoriesFn>(GetProcAddress(hKernel32, "SetDefaultDllDirectories"));
+			if (pSetDefaultDllDirectories != NULL)
+			{
+				pSetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+			}
+		}
+	}
+
 	MSG msg;
 	CheckArgument();
 	hInst = hInstance;
@@ -1450,7 +1466,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 	check_admin(/*is_runas_admin*/);
 	if (is_from_self_restart && !keep_update_history)
 	{
-		_wsystem(L"rd /s /q " UPDATE_TEMP_DIR);
+		remove_directory_recursive(UPDATE_TEMP_DIR);
 	}
 	//initialize_local();
 	//

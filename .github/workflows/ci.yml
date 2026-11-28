@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (x64 / x86 / Debug)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild and detect PlatformToolset
+        id: vs
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          $msbuild = Join-Path $vsPath "MSBuild\Current\Bin\MSBuild.exe"
+          if (-not (Test-Path $msbuild)) { throw "MSBuild not found at $msbuild" }
+          $vctools = Get-ChildItem (Join-Path $vsPath "MSBuild\Microsoft\VC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $toolset = switch ($vctools.Name) {
+            "v180" { "v145" }
+            "v170" { "v143" }
+            "v160" { "v142" }
+            default { "v143" }
+          }
+          "msbuild=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "toolset=$toolset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "vs_path=$vsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Detected MSBuild=$msbuild Toolset=$toolset"
+
+      - name: Enable vcpkg user integration
+        shell: pwsh
+        run: |
+          $vcpkgExe = Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"
+          & $vcpkgExe integrate install
+
+      - name: Build Release|x64
+        shell: pwsh
+        run: |
+          & "${{ steps.vs.outputs.msbuild }}" CommandTrayHost.sln /t:Build `
+            /p:Configuration=Release /p:Platform=x64 `
+            /p:PlatformToolset=${{ steps.vs.outputs.toolset }} `
+            /p:CthUpdateRepo=${{ github.repository }} /v:minimal
+
+      - name: Build Release|x86
+        shell: pwsh
+        run: |
+          & "${{ steps.vs.outputs.msbuild }}" CommandTrayHost.sln /t:Build `
+            /p:Configuration=Release /p:Platform=x86 `
+            /p:PlatformToolset=${{ steps.vs.outputs.toolset }} `
+            /p:CthUpdateRepo=${{ github.repository }} /v:minimal
+
+      - name: Build Debug|x64
+        shell: pwsh
+        run: |
+          & "${{ steps.vs.outputs.msbuild }}" CommandTrayHost.sln /t:Build `
+            /p:Configuration=Debug /p:Platform=x64 `
+            /p:PlatformToolset=${{ steps.vs.outputs.toolset }} `
+            /p:CthUpdateRepo=${{ github.repository }} /v:minimal
+
+      - name: Build Updater C++ Unit Test Binary
+        shell: cmd
+        run: |
+          call "${{ steps.vs.outputs.vs_path }}\VC\Auxiliary\Build\vcvars64.bat"
+          if not exist "build-artifacts\unit" mkdir "build-artifacts\unit"
+          if not exist "%TEMP%\cth_unit_obj" mkdir "%TEMP%\cth_unit_obj"
+          cl /nologo /EHsc /W3 /DUNICODE /D_UNICODE /I CommandTrayHost /I third_party\ccronexpr /I vcpkg_installed\x64-windows\x64-windows\include /I vcpkg_installed\x64-windows\include /I CommandTrayHost\vcpkg_installed\x64-windows\x64-windows\include /Fo"%TEMP%\cth_unit_obj\\" /Fe"build-artifacts\unit\test_updater_unit.exe" tests\test_updater_unit.cpp CommandTrayHost\updater.cpp /link user32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib winhttp.lib bcrypt.lib
+
+      - name: Stage Build Artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path build-artifacts\x64, build-artifacts\x86 -Force | Out-Null
+          Copy-Item x64\Release\CommandTrayHost.exe build-artifacts\x64\CommandTrayHost.exe
+          Copy-Item Release\CommandTrayHost.exe build-artifacts\x86\CommandTrayHost.exe
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CommandTrayHost-windows
+          path: build-artifacts/
+
+  unit-test:
+    name: Unit Tests (Updater & Security)
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: CommandTrayHost-windows
+          path: build-artifacts
+
+      - name: Run Updater C++ Unit Tests (U1-U20)
+        shell: pwsh
+        run: |
+          & (Resolve-Path build-artifacts\unit\test_updater_unit.exe).Path
+
+  e2e-test:
+    name: E2E Regression Tests (x64 & x86)
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout test scripts
+        uses: actions/checkout@v4
+
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: CommandTrayHost-windows
+          path: build-artifacts
+
+      - name: Run Full E2E Regression Suite on Release|x64 (T1-T32)
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\run_all.ps1 `
+            -ExePath (Resolve-Path build-artifacts\x64\CommandTrayHost.exe).Path `
+            -ExpectedUpdateUrl "https://api.github.com/repos/${{ github.repository }}/releases"
+
+      - name: Run Security E2E Verification on Release|x86 (T30-T32)
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_step3_security.ps1 `
+            -ExePath (Resolve-Path build-artifacts\x86\CommandTrayHost.exe).Path `
+            -ExpectedUpdateUrl "https://api.github.com/repos/${{ github.repository }}/releases"

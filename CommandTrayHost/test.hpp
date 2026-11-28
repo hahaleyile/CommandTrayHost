@@ -54,7 +54,7 @@ void experimental_test()
 			for (int i = 0; i < test_times; i++)
 			{
 				std::vector<uint8_t> a = j.get<std::vector<uint8_t>>();
-				a.data();
+				(void)a.data();
 			}
 			auto end = std::chrono::high_resolution_clock::now();
 			LOGMESSAGE(L"j.get<std::vector<uint8_t>>().data() %d times, cost %lld miliseconds\n", test_times, std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count());
