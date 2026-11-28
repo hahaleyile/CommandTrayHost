@@ -412,6 +412,9 @@ BOOL ShowPopupMenuJson4()
 	AppendMenu(hSubMenu, MF_STRING, WM_TASKBARNOTIFY_MENUITEM_ENABLEALL, utf8_to_wstring(menu_ref[mEnableAll]).c_str());
 	AppendMenu(hSubMenu, MF_STRING, WM_TASKBARNOTIFY_MENUITEM_SHOWALL, utf8_to_wstring(menu_ref[mShowall]).c_str());
 	AppendMenu(hSubMenu, MF_STRING, WM_TASKBARNOTIFY_MENUITEM_RESTARTALL, utf8_to_wstring(menu_ref[mRestartALL]).c_str());
+	AppendMenu(hSubMenu, MF_SEPARATOR, NULL, NULL);
+	AppendMenu(hSubMenu, MF_STRING, WM_TASKBARNOTIFY_MENUITEM_ENABLE_DEFAULT, utf8_to_wstring(menu_ref[mEnableDefault]).c_str());
+	AppendMenu(hSubMenu, MF_STRING, WM_TASKBARNOTIFY_MENUITEM_RESTART_DEFAULT, utf8_to_wstring(menu_ref[mRestartDefault]).c_str());
 	AppendMenu(vctHmenu[0], MF_STRING | MF_POPUP, reinterpret_cast<UINT_PTR>(hSubMenu), utf8_to_wstring(menu_ref[mAll]).c_str());
 	vctHmenu.push_back(hSubMenu);
 	AppendMenu(vctHmenu[0], MF_SEPARATOR, NULL, NULL);
@@ -967,6 +970,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		{
 			restart_all(ghJob);
 		}
+		else if (nID == WM_TASKBARNOTIFY_MENUITEM_ENABLE_DEFAULT)
+		{
+			start_default(ghJob);
+		}
+		else if (nID == WM_TASKBARNOTIFY_MENUITEM_RESTART_DEFAULT)
+		{
+			restart_default(ghJob);
+		}
 		else if (nID == WM_TASKBARNOTIFY_MENUITEM_EXIT)
 		{
 			/*kill_all(global_stat);
@@ -1076,7 +1087,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			//PostMessage(hConsole, WM_CLOSE, 0, 0);
 			PostMessage(hWnd, WM_CLOSE, 0, 0);
 		}
-		else if (WM_TASKBARNOTIFY_MENUITEM_ELEVATE <= nID && nID <= WM_TASKBARNOTIFY_MENUITEM_RESTARTALL)
+		else if ((WM_TASKBARNOTIFY_MENUITEM_ELEVATE <= nID && nID <= WM_TASKBARNOTIFY_MENUITEM_RESTARTALL) ||
+			nID == WM_TASKBARNOTIFY_MENUITEM_ENABLE_DEFAULT ||
+			nID == WM_TASKBARNOTIFY_MENUITEM_RESTART_DEFAULT)
 		{
 			SendMessage(hWnd, WM_COMMAND, nID, NULL);
 		}

@@ -16,6 +16,8 @@ enum GloabalMenuNameIndx
 	mHideAll,
 	mShowall,
 	mRestartALL,
+	mEnableDefault,
+	mRestartDefault,
 	mElevate,
 	mExit,
 
@@ -34,6 +36,8 @@ const int hotkey_ids_global_section[] = {
 	WM_TASKBARNOTIFY_MENUITEM_HIDEALL,
 	WM_TASKBARNOTIFY_MENUITEM_SHOWALL,
 	WM_TASKBARNOTIFY_MENUITEM_RESTARTALL,
+	WM_TASKBARNOTIFY_MENUITEM_ENABLE_DEFAULT,
+	WM_TASKBARNOTIFY_MENUITEM_RESTART_DEFAULT,
 	WM_TASKBARNOTIFY_MENUITEM_ELEVATE,
 	WM_TASKBARNOTIFY_MENUITEM_EXIT,
 	WM_HOTKEY_LEFT_CLICK, //left click
@@ -61,6 +65,8 @@ BOOL hide_current_window(HWND hwnd);
 void hideshow_all(bool is_hideall = true);
 void start_all(HANDLE, bool force = false);
 void restart_all(HANDLE);
+void start_default(HANDLE);
+void restart_default(HANDLE);
 void update_hwnd_all();
 void unregisterhotkey_killtimer_all();
 void kill_all(bool is_exit = true, int exclusion_id = 0);

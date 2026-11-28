@@ -15,6 +15,8 @@ const nlohmann::json language_data = u8R"json({
         "Enable All": "Enable All",
         "Show All": "Show All",
         "Restart All":"Restart All",
+        "Enable Default": "Enable Default",
+        "Restart Default": "Restart Default",
         "All": "All",
         "Start on Boot": "Start on Boot",
         "Elevate": "Elevate",

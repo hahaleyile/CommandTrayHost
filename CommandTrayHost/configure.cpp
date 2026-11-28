@@ -5,6 +5,8 @@
 #include "language.h"
 #include "cache.h"
 #include "cron.h"
+#include <unordered_map>
+#include <unordered_set>
 
 
 extern bool is_runas_admin;
@@ -958,6 +960,8 @@ rapidjson::SizeType configure_reader(std::string& out)
 		{ u8"隐藏全部", u8"Hide All" },
 		{ u8"全部显示", u8"Show All" },
 		{ u8"全部重启", u8"Restart All" },
+		{ u8"启动默认项", u8"Enable Default" },
+		{ u8"重启默认项", u8"Restart Default" },
 		{ u8"提权", u8"Elevate" },
 		{ u8"退出", u8"Exit" },
 		//need to add by others
@@ -990,7 +994,7 @@ rapidjson::SizeType configure_reader(std::string& out)
 	};
 	int global_hotkey_idx = 0;
 	auto lambda_global_hotkey_idx = [&global_menu, &configs_menu, &global_hotkey_idx, &current_hotkey_success, &allocator, &d](Value& val, PCSTR name)->bool {
-		const int index_of_left_click = 7;
+		const int index_of_left_click = 9;
 		const int others_menu_translation = ARRAYSIZE(global_menu) - index_of_left_click;
 		if (global_hotkey_idx < index_of_left_click)
 		{
@@ -1035,7 +1039,7 @@ rapidjson::SizeType configure_reader(std::string& out)
 			WM_HOTKEY_MINUS_ALPHA,
 			WM_HOTKEY_TOPMOST,
 		};*/
-		const int index_of_left_click = 7;
+		const int index_of_left_click = 9;
 		bool ret = registry_hotkey(
 			val[name].GetString(),
 			hotkey_ids_global_section[global_hotkey_idx],
@@ -1055,6 +1059,8 @@ rapidjson::SizeType configure_reader(std::string& out)
 		{ "hide_all", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
 		{ "show_all", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
 		{ "restart_all", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
+		{ "enable_default", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
+		{ "restart_default", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
 		{ "elevate", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
 		{ "exit", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
 		{ "left_click", iStringType, true, lambda_global_hotkey, lambda_global_hotkey_idx },
@@ -1215,6 +1221,15 @@ rapidjson::SizeType configure_reader(std::string& out)
 				{
 					//SAFE_RETURN_VAL_FREE_FCLOSE(readBuffer, fp, NULL);
 					return false;
+				}
+				bool default_enabled = m["enabled"].GetBool();
+				if (m.HasMember("default_enabled"))
+				{
+					m["default_enabled"] = default_enabled;
+				}
+				else
+				{
+					m.AddMember("default_enabled", default_enabled, allocator);
 				}
 				if (enable_hot_reload && config_i_unchanged) // check running is true, cnt>=current
 				{
@@ -1924,6 +1939,7 @@ int init_global(HANDLE& ghJob, HICON& hIcon)
 			i["show"] = false;
 			i["en_job"] = false;
 		}
+		i["disabled_by_all"] = false;
 		std::wstring cmd = utf8_to_wstring(i["cmd"]), path = utf8_to_wstring(i["path"]);
 		path = get_abs_path(path, cmd);
 		TCHAR commandLine[MAX_PATH * 128]; // 这个必须要求是可写的字符串，不能是const的。
@@ -1942,6 +1958,7 @@ int init_global(HANDLE& ghJob, HICON& hIcon)
 			if (!file_exist)
 			{
 				i["enabled"] = false;
+				i["default_enabled"] = false;
 				LOGMESSAGE(L"File not exist! %S %s\n", i["name"], commandLine);
 			}
 			i["exe_seperator"] = static_cast<int>(pIdx - commandLine);
@@ -2189,6 +2206,51 @@ void update_hwnd_all()
 
 void start_all(HANDLE ghJob, bool force)
 {
+	std::unordered_set<int> active_exclusion_ids;
+	std::unordered_map<int, size_t> exclusion_selected_idx;
+	std::unordered_map<int, int> exclusion_selected_prio;
+
+	if (force)
+	{
+		for (auto& itm : (*global_configs_pointer))
+		{
+			if (json_object_has_member(itm, "running") && itm["running"].get<bool>())
+			{
+				int eid = itm.value("exclusion_id", 0);
+				if (eid > 0)
+				{
+					active_exclusion_ids.insert(eid);
+				}
+			}
+		}
+		size_t scan_idx = 0;
+		for (auto& itm : (*global_configs_pointer))
+		{
+			if (!itm.value("ignore_all", false))
+			{
+				int eid = itm.value("exclusion_id", 0);
+				if (eid > 0 && active_exclusion_ids.count(eid) == 0)
+				{
+					int prio = 1;
+					if (itm.value("disabled_by_all", false))
+					{
+						prio = 3;
+					}
+					else if (itm.value("default_enabled", false))
+					{
+						prio = 2;
+					}
+					if (exclusion_selected_prio.count(eid) == 0 || prio > exclusion_selected_prio[eid])
+					{
+						exclusion_selected_prio[eid] = prio;
+						exclusion_selected_idx[eid] = scan_idx;
+					}
+				}
+			}
+			scan_idx++;
+		}
+	}
+
 	//int cmd_idx = 0;
 	cache_config_cursor = -1;
 	for (auto& i : (*global_configs_pointer))
@@ -2206,7 +2268,14 @@ void start_all(HANDLE ghJob, bool force)
 			if (false == ignore_all)*/
 			if (!i.value("ignore_all", false))
 			{
-				if (!json_object_has_member(i, "exclusion_id"))
+				int eid = i.value("exclusion_id", 0);
+				if (eid <= 0)
+				{
+					i["enabled"] = true;
+				}
+				else if (active_exclusion_ids.count(eid) == 0 &&
+					exclusion_selected_idx.count(eid) > 0 &&
+					exclusion_selected_idx[eid] == static_cast<size_t>(cache_config_cursor))
 				{
 					i["enabled"] = true;
 				}
@@ -2248,9 +2317,21 @@ void start_all(HANDLE ghJob, bool force)
 		bool is_enabled = i["enabled"];
 		if (is_enabled)
 		{
+			i["disabled_by_all"] = false;
 			create_process(i, ghJob);
 		}
 		//cmd_idx++;
+	}
+	if (force)
+	{
+		for (auto& itm : (*global_configs_pointer))
+		{
+			int eid = itm.value("exclusion_id", 0);
+			if (eid > 0 && exclusion_selected_idx.count(eid) > 0)
+			{
+				itm["disabled_by_all"] = false;
+			}
+		}
 	}
 	if (enable_cache && false == is_cache_valid)
 	{
@@ -2307,6 +2388,88 @@ void restart_all(HANDLE ghJob)
 	{
 		flush_cache();
 	}*/
+}
+
+void start_default(HANDLE ghJob)
+{
+	std::unordered_set<int> handled_exclusion_ids;
+	cache_config_cursor = -1;
+	for (auto& i : (*global_configs_pointer))
+	{
+		cache_config_cursor++;
+		if (i.value("ignore_all", false))
+		{
+			continue;
+		}
+		if (!i.value("default_enabled", false))
+		{
+			continue;
+		}
+		int exclusion_id = i.value("exclusion_id", 0);
+		if (exclusion_id > 0)
+		{
+			if (handled_exclusion_ids.count(exclusion_id) > 0)
+			{
+				continue;
+			}
+			handled_exclusion_ids.insert(exclusion_id);
+		}
+		if (json_object_has_member(i, "running") && i["running"].get<bool>())
+		{
+			continue;
+		}
+		if (exclusion_id > 0)
+		{
+			int saved_cursor = cache_config_cursor;
+			kill_all(false, exclusion_id);
+			cache_config_cursor = saved_cursor;
+		}
+		i["enabled"] = true;
+		i["disabled_by_all"] = false;
+		create_process(i, ghJob);
+	}
+	if (enable_cache && false == is_cache_valid)
+	{
+		flush_cache();
+	}
+}
+
+void restart_default(HANDLE ghJob)
+{
+	std::unordered_set<int> handled_exclusion_ids;
+	cache_config_cursor = -1;
+	for (auto& i : (*global_configs_pointer))
+	{
+		cache_config_cursor++;
+		if (i.value("ignore_all", false))
+		{
+			continue;
+		}
+		if (!i.value("default_enabled", false))
+		{
+			continue;
+		}
+		int exclusion_id = i.value("exclusion_id", 0);
+		if (exclusion_id > 0)
+		{
+			if (handled_exclusion_ids.count(exclusion_id) > 0)
+			{
+				continue;
+			}
+			handled_exclusion_ids.insert(exclusion_id);
+			int saved_cursor = cache_config_cursor;
+			kill_all(false, exclusion_id);
+			cache_config_cursor = saved_cursor;
+		}
+		i["enabled"] = true;
+		i["disabled_by_all"] = false;
+		const bool require_admin = i.value("require_admin", false);
+		create_process(i, ghJob, require_admin);
+	}
+	if (enable_cache && false == is_cache_valid)
+	{
+		flush_cache();
+	}
 }
 
 wchar_t const* level_menu_symbol_p;
@@ -2952,14 +3115,25 @@ void disable_enable_menu(nlohmann::json& jsp, HANDLE ghJob, bool runas_admin)
 		jsp["running"] = false;
 		jsp["show"] = false;
 		jsp["enabled"] = false;
+		jsp["disabled_by_all"] = false;
 	}
 	else
 	{
 		int exclusion_id = jsp.value("exclusion_id", 0);
 		if (exclusion_id > 0)
 		{
+			int saved_cursor = cache_config_cursor;
 			kill_all(false, exclusion_id);
+			cache_config_cursor = saved_cursor;
+			for (auto& itm : (*global_configs_pointer))
+			{
+				if (itm.value("exclusion_id", 0) == exclusion_id)
+				{
+					itm["disabled_by_all"] = false;
+				}
+			}
 		}
+		jsp["disabled_by_all"] = false;
 		jsp["enabled"] = true;
 		create_process(jsp, ghJob, runas_admin);
 	}
@@ -3280,6 +3454,8 @@ void unregisterhotkey_killtimer_all()
 			"hide_all",
 			"show_all",
 			"restart_all",
+			"enable_default",
+			"restart_default",
 			"elevate",
 			"exit",
 			"left_click",
@@ -3358,6 +3534,25 @@ void kill_all(bool is_exit/* = true*/, int exclusion_id)
 	std::ofstream o("kill_all.txt");
 	o << "ok!" << std::endl;
 #endif
+	if (is_exit == false && exclusion_id == 0)
+	{
+		bool has_target_running = false;
+		for (auto& itm : (*global_configs_pointer))
+		{
+			if (itm["running"].get<bool>() && !itm.value("ignore_all", false))
+			{
+				has_target_running = true;
+				break;
+			}
+		}
+		if (has_target_running)
+		{
+			for (auto& itm : (*global_configs_pointer))
+			{
+				itm["disabled_by_all"] = false;
+			}
+		}
+	}
 	cache_config_cursor = -1;
 	for (auto& itm : (*global_configs_pointer))
 	{
@@ -3428,6 +3623,7 @@ void kill_all(bool is_exit/* = true*/, int exclusion_id)
 				itm["running"] = false;
 				itm["show"] = false;
 				itm["enabled"] = false;
+				itm["disabled_by_all"] = (exclusion_id == 0);
 				update_cache_enabled_start_show(false, false);
 			}
 		}
