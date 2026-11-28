@@ -238,20 +238,12 @@ Windows命令行程序运行监控系统托盘管理工具
 
 # 如何编译
 
-1. VS2015 Update3 或者 VS2017 (其实这是vcpkg的要求)
+1. 安装 Visual Studio 2019 或更高版本（如使用 VS 2022/2026 且未安装 `v142` 工具集，可在打开后重定解决方案目标，或通过 `/p:PlatformToolset=...` 指定）
 2. 安装 [vcpkg](https://github.com/Microsoft/vcpkg)
-3. 为当前用户集成vcpkg，以管理员命令行运行(只要用管理员运行一次，以后就不需要管理员权限了) `vcpkg integrate install`
-4. 安装 rapidjson 和 nlohmann::json. `vcpkg install rapidjson rapidjson:x64-windows nlohmann-json nlohmann-json:x64-windows`
-5. 打开 `CommandTrayHost.sln`, 点击编译.
+3. 为当前用户集成 vcpkg，以管理员命令行运行（只需运行一次） `vcpkg integrate install`
+4. 打开 `CommandTrayHost.sln`，点击编译。项目已启用 vcpkg manifest 模式（`vcpkg.json`），编译时会自动安装 `rapidjson` 和 `nlohmann-json`。
 
-为了保证`resource.h`和`CommandTrayHost.rc`编码为UTF-16LE(UCS-2)带BOM，在`git clone`之前，可能需要在`%USERPROFILE%\.gitconfig`文件最后面(不存在新建一个)加上如下内容:
-
-```ini
-[filter "utf16"]
-    clean = iconv -f utf-16le -t utf-8
-    smudge = iconv -f utf-8 -t utf-16le
-    required
-```
+> 说明：`CommandTrayHost.rc` 已改用 UTF-8（无 BOM）配合 `#pragma code_page(65001)`，无需再预先在 `%USERPROFILE%\.gitconfig` 中配置 Git `utf16` filter。
 
 # 如何本地化
 

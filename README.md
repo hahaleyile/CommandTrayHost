@@ -230,20 +230,12 @@ example configure
 
 # How to Build
 
-1. Install VS2015 Update 3 or VS 2017
+1. Install Visual Studio 2019 or later (for VS 2022/2026, retarget the solution or pass `/p:PlatformToolset=...` if `v142` is not installed)
 2. Install [vcpkg](https://github.com/Microsoft/vcpkg)
 3. Hook up user-wide integration, run (note: requires admin on first use) `vcpkg integrate install`
-4. Install rapidjson and nlohmann::json. `vcpkg install rapidjson rapidjson:x64-windows nlohmann-json nlohmann-json:x64-windows`
-5. Open `CommandTrayHost.sln`, and build.
+4. Open `CommandTrayHost.sln`, and build. Dependencies (`rapidjson` and `nlohmann-json`) are automatically installed via vcpkg manifest mode (`vcpkg.json`).
 
-In order to make sure `resource.h` and `CommandTrayHost.rc` is checkouted in encoding UTF-16LE(UCS-2) with BOM. Before run `git clone`, you need to add following script to `%USERPROFILE%\.gitconfig` .
-
-```ini
-[filter "utf16"]
-    clean = iconv -f utf-16le -t utf-8
-    smudge = iconv -f utf-8 -t utf-16le
-    required
-```
+> Note: `CommandTrayHost.rc` uses UTF-8 (without BOM) with `#pragma code_page(65001)`, so configuring a Git `utf16` filter in `%USERPROFILE%\.gitconfig` is no longer required.
 
 # Localization
 
